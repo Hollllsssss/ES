@@ -1,0 +1,3641 @@
+local function dbg(msg) pcall(function() print("[Emote Studio] " .. tostring(msg)) end) end
+
+local plrs = game:GetService("Players")
+local as = game:GetService("AssetService")
+local aes = game:GetService("AvatarEditorService")
+local rs = game:GetService("RunService")
+local hs = game:GetService("HttpService")
+local cp = game:GetService("ContentProvider")
+local uis = game:GetService("UserInputService")
+local mps = game:GetService("MarketplaceService")
+local lp = plrs.LocalPlayer
+
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.EmoteStudioCleanup) == "function" then pcall(env.EmoteStudioCleanup) end
+
+local connections = {}
+local function track(c) connections[#connections + 1] = c; return c end
+
+local toast
+local onMetaChanged
+local onHistoryChanged
+
+local camera = workspace.CurrentCamera or workspace:WaitForChild("Camera", 10)
+local vpSize = camera and camera.ViewportSize or Vector2.new(1280, 720)
+local W0, H0 = 700, 450
+local baseScale = math.clamp(math.min(vpSize.X / 1920, vpSize.Y / 1080), 0.55, 3) * 1.35
+local scale = math.min(baseScale, (vpSize.X * 0.97) / W0, (vpSize.Y * 0.95) / H0)
+if scale <= 0 or scale ~= scale then scale = 1 end
+local function s(n) return math.round(n * scale) end
+
+local C = {
+	bg = Color3.fromRGB(38, 38, 40),
+	panel = Color3.fromRGB(46, 46, 48),
+	surface = Color3.fromRGB(58, 58, 60),
+	surfaceHi = Color3.fromRGB(74, 74, 76),
+	stroke = Color3.fromRGB(96, 96, 98),
+	accent = Color3.fromRGB(150, 150, 152),
+	accent2 = Color3.fromRGB(180, 180, 182),
+	text = Color3.fromRGB(232, 232, 234),
+	textDim = Color3.fromRGB(178, 178, 180),
+	textMuted = Color3.fromRGB(130, 130, 132),
+	overlay = Color3.fromRGB(24, 24, 26),
+	green = Color3.fromRGB(150, 150, 152),
+	red = Color3.fromRGB(190, 120, 120),
+	gold = Color3.fromRGB(210, 190, 140),
+	orange = Color3.fromRGB(190, 160, 120),
+	pillBg = Color3.fromRGB(72, 72, 76),
+	pillTx = Color3.fromRGB(210, 210, 212),
+	badBg = Color3.fromRGB(90, 60, 60),
+	badTx = Color3.fromRGB(220, 170, 170),
+	wearBg = Color3.fromRGB(88, 88, 92),
+}
+local WHITE = Color3.new(1, 1, 1)
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do o[k] = v end
+	if parent then o.Parent = parent end
+	return o
+end
+
+local EASE = {
+	Linear = function(x) return x end,
+	Quad = function(x) return 1 - (1 - x) * (1 - x) end,
+	Quint = function(x) local y = 1 - x; return 1 - y * y * y * y * y end,
+	Back = function(x)
+		local c1 = 1.70158
+		local y = x - 1
+		return 1 + (c1 + 1) * y * y * y + c1 * y * y
+	end,
+}
+local function lerpValue(a, b, e)
+	local ty = typeof(a)
+	if ty == "number" then return a + (b - a) * e end
+	return a:Lerp(b, e)
+end
+
+local activeTweens, tweenSlots = {}, setmetatable({}, {__mode = "k"})
+local tweenConn
+local TweenObj = {}
+TweenObj.__index = TweenObj
+function TweenObj:Cancel() self.cancelled = true end
+TweenObj.Destroy = TweenObj.Cancel
+
+local function releaseTween(rec)
+	local slots = tweenSlots[rec.obj]
+	if slots then
+		for prop in pairs(rec.p) do
+			if slots[prop] == rec then slots[prop] = nil end
+		end
+	end
+end
+
+local function tweenStep()
+	local now = os.clock()
+	local n = #activeTweens
+	local i = 1
+	while i <= n do
+		local rec = activeTweens[i]
+		local o = rec.obj
+		local done = rec.cancelled or o.Parent == nil or next(rec.p) == nil
+		if not done then
+			local x = (now - rec.t0) / rec.dur
+			if rec.loop then
+				x = x - math.floor(x)
+			elseif x >= 1 then
+				x = 1
+				done = true
+			end
+			local e = rec.ease(x)
+			for prop, pr in pairs(rec.p) do
+				if done and not rec.loop then
+					o[prop] = pr[2]
+				else
+					o[prop] = lerpValue(pr[1], pr[2], e)
+				end
+			end
+		end
+		if done then
+			releaseTween(rec)
+			activeTweens[i] = activeTweens[n]
+			activeTweens[n] = nil
+			n -= 1
+		else
+			i += 1
+		end
+	end
+	if n == 0 and tweenConn then
+		tweenConn:Disconnect()
+		tweenConn = nil
+	end
+end
+
+local function tw(o, time, props, style, dir, loop)
+	local slots = tweenSlots[o]
+	if not slots then slots = {}; tweenSlots[o] = slots end
+	local rec = setmetatable({
+		obj = o, p = {}, t0 = os.clock(), dur = math.max(time, 0.001), loop = loop and true or false,
+		ease = EASE[style and style.Name or "Quad"] or EASE.Quad,
+	}, TweenObj)
+	if dir == Enum.EasingDirection.In and rec.loop == false and style and style.Name ~= "Linear" then
+		local out = rec.ease
+		rec.ease = function(x) return 1 - out(1 - x) end
+	end
+	for prop, goal in pairs(props) do
+		local old = slots[prop]
+		if old then old.p[prop] = nil end
+		local ok, from = pcall(function() return o[prop] end)
+		if ok and from ~= nil then
+			rec.p[prop] = {from, goal}
+			slots[prop] = rec
+		end
+	end
+	if next(rec.p) == nil then return rec end
+	activeTweens[#activeTweens + 1] = rec
+	if not tweenConn then tweenConn = rs.RenderStepped:Connect(tweenStep) end
+	return rec
+end
+local function tweenShutdown()
+	if tweenConn then tweenConn:Disconnect(); tweenConn = nil end
+	table.clear(activeTweens)
+end
+
+local function collectFade(root)
+	local list = {}
+	local function collect(obj)
+		local isText = obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")
+		list[#list + 1] = {obj = obj, bgT = obj.BackgroundTransparency, txtT = isText and obj.TextTransparency or nil}
+		for _, c in ipairs(obj:GetChildren()) do
+			if c:IsA("GuiObject") then collect(c) end
+		end
+	end
+	collect(root)
+	return list
+end
+
+local function corner(p, r) return new("UICorner", {CornerRadius = UDim.new(0, r or s(8))}, p) end
+local function round(p) return new("UICorner", {CornerRadius = UDim.new(1, 0)}, p) end
+local function stroke(p, color, th, tr)
+	return new("UIStroke", {Color = color or C.stroke, Thickness = th or 1, Transparency = tr or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, p)
+end
+local function pad(p, l, r, t, b)
+	return new("UIPadding", {PaddingLeft = UDim.new(0, l or 0), PaddingRight = UDim.new(0, r or 0), PaddingTop = UDim.new(0, t or 0), PaddingBottom = UDim.new(0, b or 0)}, p)
+end
+
+local shimmers = {}
+local function applyShimmer(obj, c1, c2, speed)
+	if shimmers[obj] then return end
+	local grad = new("UIGradient", {
+		Name = "ShimmerGrad", Rotation = 25, Offset = Vector2.new(-1, 0),
+		Color = ColorSequence.new({ColorSequenceKeypoint.new(0, c1), ColorSequenceKeypoint.new(0.5, c2), ColorSequenceKeypoint.new(1, c1)}),
+	}, obj)
+	local tween = tw(grad, speed or 1.3, {Offset = Vector2.new(1, 0)}, Enum.EasingStyle.Linear, Enum.EasingDirection.In, true)
+	shimmers[obj] = {grad, tween}
+end
+local function stopShimmer(obj)
+	local d = shimmers[obj]
+	if d then
+		pcall(function() d[2]:Cancel() end)
+		pcall(function() d[1]:Destroy() end)
+		shimmers[obj] = nil
+	end
+end
+
+local btnState = setmetatable({}, {__mode = "k"})
+local function bindHover(b)
+	b.MouseEnter:Connect(function()
+		local st = btnState[b]; if not st then return end
+		st.hover = true
+		tw(b, 0.12, {BackgroundColor3 = st.bg:Lerp(WHITE, 0.1)})
+	end)
+	b.MouseLeave:Connect(function()
+		local st = btnState[b]; if not st then return end
+		st.hover = false
+		tw(b, 0.15, {BackgroundColor3 = st.bg})
+	end)
+	b.MouseButton1Down:Connect(function()
+		local st = btnState[b]; if not st then return end
+		tw(b, 0.08, {BackgroundColor3 = st.bg:Lerp(Color3.new(0, 0, 0), 0.15)})
+	end)
+	b.MouseButton1Up:Connect(function()
+		local st = btnState[b]; if not st then return end
+		tw(b, 0.12, {BackgroundColor3 = st.hover and st.bg:Lerp(WHITE, 0.1) or st.bg})
+	end)
+end
+local function mkBtn(parent, props, bg, bgT, txt)
+	props = props or {}
+	props.AutoButtonColor = false
+	props.BorderSizePixel = 0
+	props.Font = props.Font or Enum.Font.GothamBold
+	props.TextSize = props.TextSize or s(15)
+	props.BackgroundColor3 = bg
+	props.BackgroundTransparency = bgT or 0
+	props.TextColor3 = txt or C.text
+	local b = new("TextButton", props, parent)
+	btnState[b] = {bg = bg, hover = false}
+	bindHover(b)
+	return b
+end
+local function setBtn(b, bg, bgT, txt)
+	local st = btnState[b]; if not st then return end
+	st.bg = bg
+	tw(b, 0.15, {
+		BackgroundColor3 = st.hover and bg:Lerp(WHITE, 0.1) or bg,
+		BackgroundTransparency = bgT or 0,
+		TextColor3 = txt or b.TextColor3,
+	})
+end
+
+local function commas(n)
+	local str = tostring(math.floor(tonumber(n) or 0))
+	local out = str:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+	if out:sub(1, 1) == "," then out = out:sub(2) end
+	return out
+end
+
+local function enumItem(enumName, itemName)
+	local ok, v = pcall(function() return Enum[enumName][itemName] end)
+	if ok and typeof(v) == "EnumItem" then return v end
+	return nil
+end
+local function setParam(p, name, value) return (pcall(function() p[name] = value end)) end
+
+local CACHE_FILE_NAME = "emote_animation_cache.json"
+local SAVED_BUNDLES_FILE = "FeEmote_Bookmarks.json"
+local HISTORY_FILE = "FeEmote_History.json"
+local HISTORY_MAX = 30
+local SETTINGS_FILE = "FeEmote_Settings.json"
+
+local function loadJSON(file)
+	local ok, content = pcall(function()
+		if isfile and not isfile(file) then return nil end
+		return readfile(file)
+	end)
+	if ok and type(content) == "string" and content ~= "" then
+		local suc, decoded = pcall(function() return hs:JSONDecode(content) end)
+		if suc and type(decoded) == "table" then return decoded end
+	end
+	return {}
+end
+local function saveJSON(file, data)
+	pcall(function() writefile(file, hs:JSONEncode(data)) end)
+end
+local queued = {}
+local function queueSave(file, data)
+	if queued[file] then return end
+	queued[file] = true
+	task.delay(1.5, function()
+		queued[file] = nil
+		saveJSON(file, data)
+	end)
+end
+
+local assetCache, inflight, metaCache = {}, {}, {}
+local fileCache = loadJSON(CACHE_FILE_NAME)
+local savedBookmarks = loadJSON(SAVED_BUNDLES_FILE)
+local historyList = loadJSON(HISTORY_FILE)
+local scriptSettings = loadJSON(SETTINGS_FILE)
+
+if next(historyList) ~= nil and historyList[1] == nil then historyList = {} end
+
+if type(scriptSettings.emoteSpeed) ~= "number" then scriptSettings.emoteSpeed = 1 end
+if scriptSettings.loopEmote == nil then scriptSettings.loopEmote = true end
+if scriptSettings.stopOnMove == nil then scriptSettings.stopOnMove = true end
+if scriptSettings.sitEnabled == nil then scriptSettings.sitEnabled = true end
+if type(scriptSettings.sitHeight) ~= "number" then scriptSettings.sitHeight = 0 end
+
+local function saveSettings() saveJSON(SETTINGS_FILE, scriptSettings) end
+
+local onEmoteChanged -- assigned by the UI
+
+local function say(text, kind)
+	if toast then toast(text, kind) end
+end
+
+------------------------------------------------------------------------
+-- Emote animation loading
+------------------------------------------------------------------------
+-- A catalog emote is a single asset. Loading it through GetObjects gives us
+-- the real Animation instance; if that fails we fall back to using the asset
+-- id directly as an AnimationId.
+local function fetchAnimations(id)
+	local t, ser = {}, {}
+	pcall(function()
+		local objs = game:GetObjects("rbxassetid://" .. tostring(id))
+		if not objs then return end
+		local function processItem(item)
+			if item:IsA("Animation") and item.AnimationId ~= "" then
+				t[#t + 1] = item:Clone()
+				ser[#ser + 1] = {Name = item.Name, AnimationId = item.AnimationId}
+			end
+		end
+		for _, o in ipairs(objs) do
+			processItem(o)
+			for _, c in ipairs(o:GetDescendants()) do processItem(c) end
+		end
+	end)
+	return t, ser
+end
+
+local function get(id)
+	local sid = tostring(id)
+	if assetCache[sid] then return assetCache[sid] end
+	local cached = fileCache[sid]
+	if type(cached) == "table" and #cached > 0 then
+		local rebuilt = {}
+		for _, d in ipairs(cached) do
+			if d.AnimationId and d.AnimationId ~= "" then
+				local a = Instance.new("Animation")
+				a.Name = d.Name or "Emote"
+				a.AnimationId = d.AnimationId
+				rebuilt[#rebuilt + 1] = a
+			end
+		end
+		if #rebuilt > 0 then assetCache[sid] = rebuilt; return rebuilt end
+	end
+	if inflight[sid] then
+		local t0 = os.clock()
+		while inflight[sid] and os.clock() - t0 < 20 do task.wait(0.05) end
+		return assetCache[sid] or {}
+	end
+	inflight[sid] = true
+	local ok, t, ser = pcall(fetchAnimations, id)
+	inflight[sid] = nil
+	if not ok or type(t) ~= "table" then return {} end
+	if #t > 0 then
+		assetCache[sid] = t
+		fileCache[sid] = ser
+		queueSave(CACHE_FILE_NAME, fileCache)
+	end
+	return t
+end
+
+local function clearAssetCache(id)
+	local sid = tostring(id)
+	assetCache[sid], fileCache[sid] = nil, nil
+	queueSave(CACHE_FILE_NAME, fileCache)
+end
+
+local function normalizeAnimationId(value)
+	local raw = tostring(value or "")
+	local digits = raw:match("(%d+)")
+	return digits or raw
+end
+
+-- Candidate animations for an emote: whatever GetObjects gave us, then the raw
+-- asset id as a last resort.
+local function addDirect(list, payload)
+	local direct = normalizeAnimationId(payload.Id)
+	local haveDirect = false
+	for _, a in ipairs(list) do
+		if normalizeAnimationId(a.AnimationId) == direct then haveDirect = true; break end
+	end
+	if not haveDirect and direct ~= "" then
+		local a = Instance.new("Animation")
+		a.Name = payload.Name or "Emote"
+		a.AnimationId = "rbxassetid://" .. direct
+		list[#list + 1] = a
+	end
+	return list
+end
+
+-- Never yields and never calls GetObjects: only what is already cached, plus the
+-- raw asset id. Used by the grid cards so changing page cannot stall the client.
+local function getCachedTracks(payload)
+	local sid = tostring(payload.Id)
+	local list = {}
+	local cached = assetCache[sid]
+	if not cached then
+		local f = fileCache[sid]
+		if type(f) == "table" and #f > 0 then
+			cached = {}
+			for _, d in ipairs(f) do
+				if d.AnimationId and d.AnimationId ~= "" then
+					local a = Instance.new("Animation")
+					a.Name = d.Name or "Emote"
+					a.AnimationId = d.AnimationId
+					cached[#cached + 1] = a
+				end
+			end
+			if #cached > 0 then assetCache[sid] = cached else cached = nil end
+		end
+	end
+	for _, a in ipairs(cached or {}) do list[#list + 1] = a end
+	local hasReal = #list > 0
+	return addDirect(list, payload), hasReal
+end
+
+-- Full lookup (may call GetObjects, which can freeze the client for a moment).
+local function getTracksFor(payload)
+	local list = {}
+	for _, a in ipairs(get(payload.Id)) do list[#list + 1] = a end
+	return addDirect(list, payload)
+end
+
+-- Attempt 1 uses the cache when it holds the real animation(s); otherwise (or on
+-- later attempts) do the full lookup. The raw emote asset id alone is NOT an
+-- animation, so playing it by itself only produces a T-pose.
+local function resolveTracks(payload, attempt)
+	if attempt == 1 then
+		local list, hasReal = getCachedTracks(payload)
+		if hasReal then return list end
+	end
+	return getTracksFor(payload)
+end
+
+-- One-at-a-time GetObjects queue for the grid previews, so the client never
+-- gets a burst of freezes when a page of cards loads.
+local fetchQueue, fetchQueued, fetchWorker = {}, {}, false
+local fetchQueueAlive = true
+local function queueFetch(id)
+	local sid = tostring(id)
+	if assetCache[sid] or fetchQueued[sid] then return end
+	fetchQueued[sid] = true
+	fetchQueue[#fetchQueue + 1] = sid
+	if fetchWorker then return end
+	fetchWorker = true
+	task.spawn(function()
+		while fetchQueueAlive and #fetchQueue > 0 do
+			local sid2 = table.remove(fetchQueue, 1)
+			if not assetCache[sid2] then pcall(get, sid2) end
+			fetchQueued[sid2] = nil
+			task.wait(0.35)
+		end
+		fetchWorker = false
+	end)
+end
+
+local function preloadAnimations(list)
+	if #list > 0 then pcall(function() cp:PreloadAsync(list) end) end
+end
+
+------------------------------------------------------------------------
+-- History
+------------------------------------------------------------------------
+local function recordHistory(id, name)
+	if not id then return end
+	local key = tostring(id)
+	for i = #historyList, 1, -1 do
+		if tostring(historyList[i].Id) == key then table.remove(historyList, i) end
+	end
+	local mt = metaCache[key] or {}
+	table.insert(historyList, 1, {
+		Id = id, Name = name or "Unknown", Time = os.time(), Kind = mt.kind, Amount = mt.amount, Creator = mt.creator,
+	})
+	while #historyList > HISTORY_MAX do table.remove(historyList) end
+	saveJSON(HISTORY_FILE, historyList)
+	if onHistoryChanged then onHistoryChanged() end
+end
+
+------------------------------------------------------------------------
+-- Emote playback on the player's character
+------------------------------------------------------------------------
+local emoteState = {track = nil, id = nil, name = nil, startedAt = 0, gen = 0}
+
+local function notifyEmote()
+	if onEmoteChanged then pcall(onEmoteChanged) end
+end
+
+local function stopEmote(fade)
+	emoteState.gen += 1
+	local tr = emoteState.track
+	emoteState.track, emoteState.id, emoteState.name = nil, nil, nil
+	if tr then pcall(function() tr:Stop(fade or 0.2) end) end
+	notifyEmote()
+end
+
+local function getCharacterAnimator()
+	local char = lp.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return nil end
+	local animator = hum:FindFirstChildOfClass("Animator")
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = hum
+	end
+	return animator, hum
+end
+
+local function loadAndPlay(animator, animation, loopOverride)
+	local ok, tr = pcall(function()
+		local own = Instance.new("Animation")
+		own.Name = "ESEmote"
+		own.AnimationId = animation.AnimationId
+		local t = animator:LoadAnimation(own)
+		t.Priority = Enum.AnimationPriority.Action4
+		if loopOverride == nil then t.Looped = scriptSettings.loopEmote and true or false else t.Looped = loopOverride end
+		t:Play(0.15, 1, scriptSettings.emoteSpeed or 1)
+		return t
+	end)
+	if not ok or not tr then return nil end
+	-- heavy / not yet downloaded animations need a moment; a track with Length 0
+	-- has no keyframes (bad id) and would just freeze the rig in a T-pose.
+	local t0 = os.clock()
+	while os.clock() - t0 < 3 do
+		task.wait(0.05)
+		if tr.IsPlaying and tr.Length > 0 then return tr end
+	end
+	pcall(function() tr:Stop(0) end)
+	return nil
+end
+
+-- returns true on success, false + message on failure, nil if superseded
+local function playEmote(id, name)
+	local animator, hum = getCharacterAnimator()
+	if not animator or not hum then return false, "No character found" end
+	if hum.RigType == Enum.HumanoidRigType.R6 then return false, "R6 detected. Emotes need an R15 rig" end
+	if hum.Health <= 0 then return false, "Your character is dead" end
+
+	emoteState.gen += 1
+	local myGen = emoteState.gen
+	local prev = emoteState.track
+	emoteState.track, emoteState.id, emoteState.name = nil, nil, nil
+	if prev then pcall(function() prev:Stop(0.1) end) end
+	notifyEmote()
+
+	for attempt = 1, 2 do
+		local list
+		list = resolveTracks({Id = id, Name = name}, attempt)
+		preloadAnimations(list)
+		if myGen ~= emoteState.gen then return nil end
+		for _, anim in ipairs(list) do
+			local tr = loadAndPlay(animator, anim)
+			if myGen ~= emoteState.gen then
+				if tr then pcall(function() tr:Stop(0) end) end
+				return nil
+			end
+			if tr then
+				emoteState.track, emoteState.id, emoteState.name = tr, id, name or "Emote"
+				emoteState.startedAt = os.clock()
+				notifyEmote()
+				return true
+			end
+		end
+		clearAssetCache(id) -- retry once with a fresh fetch
+		task.wait(0.4)
+		if myGen ~= emoteState.gen then return nil end
+	end
+	return false, "Emote failed to load (you may not be able to use it)"
+end
+
+local function playEmoteById(id, name, onDone)
+	task.spawn(function()
+		local ok, err = playEmote(id, name)
+		if ok then
+			recordHistory(id, name)
+			say("Playing " .. tostring(name or "emote"), "ok")
+		elseif ok == false then
+			say(err or "Couldn't play that emote", "bad")
+		end
+		if onDone then onDone(ok) end
+	end)
+end
+
+-- Emotes end when the character moves or jumps, like the built-in ones.
+track(rs.Heartbeat:Connect(function()
+	local tr = emoteState.track
+	if not tr then return end
+	local age = os.clock() - emoteState.startedAt
+	if not tr.IsPlaying then
+		if age > 0.5 then
+			emoteState.track, emoteState.id, emoteState.name = nil, nil, nil
+			notifyEmote()
+		end
+		return
+	end
+	-- other animation scripts may retime every playing track; keep ours at the chosen speed
+	local want = scriptSettings.emoteSpeed or 1
+	if math.abs(tr.Speed - want) > 0.001 then pcall(function() tr:AdjustSpeed(want) end) end
+	if not scriptSettings.stopOnMove or age < 0.4 then return end
+	local char = lp.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	local st = hum:GetState()
+	if hum.MoveDirection.Magnitude > 0.1 or st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall then
+		stopEmote(0.25)
+	end
+end))
+
+track(lp.CharacterAdded:Connect(function()
+	emoteState.gen += 1
+	emoteState.track, emoteState.id, emoteState.name = nil, nil, nil
+	notifyEmote()
+end))
+
+local badgeRefs, fetchingMeta = {}, {}
+
+local function priceFromInfo(info)
+	local price = tonumber(info.PriceInRobux)
+	if price == 0 then return "free", 0 end
+	if price then return "paid", price end
+	if info.IsForSale == false then return "off", nil end
+	if info.IsForSale == true and info.IsLimited ~= true and info.IsLimitedUnique ~= true then return "free", 0 end
+	return nil, nil
+end
+
+local function seedMeta(entry)
+	if type(entry) ~= "table" or not entry.Id then return nil end
+	local key = tostring(entry.Id)
+	local mt = metaCache[key] or {}
+	if mt.kind == nil then
+		local rawStatus = entry.PriceStatus or entry.ItemStatus or ""
+		local status = string.lower(tostring(rawStatus))
+		local price = tonumber(entry.Price)
+		if price == nil then price = tonumber(entry.LowestPrice) end
+		if status:find("free") or price == 0 then
+			mt.kind, mt.amount = "free", 0
+		elseif status:find("off") or status:find("reseller") then
+			mt.kind = "off"
+		elseif price then
+			mt.kind, mt.amount = "paid", price
+		end
+	end
+	if entry.CreatorName and not mt.creator then mt.creator = tostring(entry.CreatorName) end
+	metaCache[key] = mt
+	return mt
+end
+
+local function ensureMeta(id, needCreator)
+	local key = tostring(id)
+	local mt = metaCache[key]
+	if mt and (mt.fetched or (mt.kind and (not needCreator or mt.creator))) then return end
+	if fetchingMeta[key] then return end
+	fetchingMeta[key] = true
+	task.spawn(function()
+		local ok, info = pcall(function() return mps:GetProductInfo(tonumber(id), Enum.InfoType.Asset) end)
+		fetchingMeta[key] = nil
+		local mm = metaCache[key] or {}
+		mm.fetched = true
+		if ok and type(info) == "table" then
+			if mm.kind == nil or mm.kind == "unknown" then
+				local k, a = priceFromInfo(info)
+				mm.kind, mm.amount = k or "unknown", a
+			end
+			if not mm.creator and type(info.Creator) == "table" and info.Creator.Name then
+				mm.creator = tostring(info.Creator.Name)
+			end
+		elseif mm.kind == nil then
+			mm.kind = "unknown"
+		end
+		metaCache[key] = mm
+		if onMetaChanged then onMetaChanged(key) end
+	end)
+end
+
+local function applyBadge(label, meta)
+	local kind = meta and meta.kind
+	local text, bg, fg
+	if kind == "paid" then text, bg, fg = "R$ " .. commas(meta.amount), C.green, Color3.fromRGB(20, 20, 22)
+	elseif kind == "free" then text, bg, fg = "FREE", C.accent2, Color3.fromRGB(20, 20, 22)
+	elseif kind == "off" then text, bg, fg = "OFFSALE", C.surfaceHi, C.textDim
+	elseif kind == "unknown" then text, bg, fg = "N/A", C.surfaceHi, C.textDim
+	else text, bg, fg = "…", C.surfaceHi, C.textMuted end
+	label.Text = text
+	tw(label, 0.2, {BackgroundColor3 = bg, TextColor3 = fg})
+end
+
+local function bindBadge(label, id)
+	local key = tostring(id)
+	badgeRefs[key] = badgeRefs[key] or {}
+	table.insert(badgeRefs[key], label)
+	applyBadge(label, metaCache[key])
+end
+
+local function mkBadge(parent, props)
+	props = props or {}
+	props.BackgroundColor3 = C.surfaceHi
+	props.AutomaticSize = Enum.AutomaticSize.X
+	props.Size = UDim2.fromOffset(0, s(22))
+	props.Font = Enum.Font.GothamBlack
+	props.TextSize = s(13)
+	props.TextColor3 = C.textMuted
+	props.Text = "…"
+	props.BorderSizePixel = 0
+	local b = new("TextLabel", props, parent)
+	round(b); pad(b, s(10), s(10))
+	return b
+end
+
+local KEY_ALIASES = {
+	cat = "category", cats = "category",
+	min = "price_min", max = "price_max",
+	pricemin = "price_min", pricemax = "price_max",
+	minprice = "price_min", maxprice = "price_max",
+}
+local VALID_KEYS = {sort = true, price_min = true, price_max = true, price = true, creator = true, sale = true, category = true, sales = true, period = true, limit = true, is = true}
+local SORT_ALIASES = {
+	mostfavorited = "MostFavorited", pricelowtohigh = "PriceLowToHigh", pricehightolow = "PriceHighToLow", recentlycreated = "RecentlyCreated",
+	rel = "Relevance", relevance = "Relevance", relevant = "Relevance",
+	new = "RecentlyCreated", newest = "RecentlyCreated", recent = "RecentlyCreated", latest = "RecentlyCreated",
+	fav = "MostFavorited", favorite = "MostFavorited", favorited = "MostFavorited", popular = "MostFavorited", top = "MostFavorited",
+	best = "Bestselling", bestselling = "Bestselling", sales = "Bestselling", seller = "Bestselling",
+	low = "PriceLowToHigh", asc = "PriceLowToHigh", cheap = "PriceLowToHigh", cheapest = "PriceLowToHigh",
+	high = "PriceHighToLow", desc = "PriceHighToLow", expensive = "PriceHighToLow",
+}
+local SAVED_SORT = {
+	new = "new", newest = "new", recent = "new", latest = "new", old = "old", oldest = "old",
+	name = "name", az = "name", alpha = "name", recentlycreated = "new", pricelowtohigh = "low", pricehightolow = "high", mostfavorited = "fav",
+	low = "low", asc = "low", cheap = "low", cheapest = "low", high = "high", desc = "high", expensive = "high",
+	fav = "fav", favorite = "fav", favorites = "fav",
+}
+local CAT_ALIASES = {
+	none = "None", all = "None", featured = "Featured", collectibles = "Collectibles", collectible = "Collectibles",
+	community = "CommunityCreations", communitycreations = "CommunityCreations", ugc = "CommunityCreations", premium = "Premium", recommended = "Recommended",
+}
+local SALES_ALIASES = {all = "All", collectibles = "Collectibles", collectible = "Collectibles", premium = "Premium"}
+local PERIOD_ALIASES = {
+	["12h"] = "Past12Hours", day = "PastDay", ["1d"] = "PastDay", ["24h"] = "PastDay", ["3d"] = "Past3Days",
+	week = "PastWeek", ["7d"] = "PastWeek", month = "PastMonth", ["30d"] = "PastMonth", all = "AllTime", alltime = "AllTime",
+}
+local LIMITS = {10, 28, 30, 60, 120}
+
+local function parseQuery(text)
+	text = text or ""
+	local tags, words = {}, {}
+	local function addTag(k, v)
+		k = string.lower(k)
+		k = KEY_ALIASES[k] or k
+		if not VALID_KEYS[k] then return false end
+		for i = #tags, 1, -1 do
+			if tags[i].key == k then table.remove(tags, i) end
+		end
+		tags[#tags + 1] = {key = k, val = v}
+		return true
+	end
+	local rest = text:gsub('([%a_]+):"([^"]*)"', function(k, v)
+		if addTag(k, v) then return " " end
+		return nil
+	end)
+	for word in rest:gmatch("%S+") do
+		local k, v = word:match("^([%a_]+):(.+)$")
+		if k and addTag(k, v) then
+		else
+			words[#words + 1] = word
+		end
+	end
+	return {keyword = table.concat(words, " "), tags = tags}
+end
+
+local function buildQuery(q)
+	local parts = {}
+	if q.keyword ~= "" then parts[#parts + 1] = q.keyword end
+	for _, tg in ipairs(q.tags) do
+		local v = tg.val
+		if v:find("%s") then v = '"' .. v .. '"' end
+		parts[#parts + 1] = tg.key .. ":" .. v
+	end
+	return table.concat(parts, " ")
+end
+
+local function interpretTag(tab, key, val)
+	key = KEY_ALIASES[key] or key
+	local v = (string.lower(val):gsub("_", ""))
+	local saved = (tab ~= "Discover")
+	if tab == "Presets" then
+		if key == "sort" then
+			local x = ({new = "new", newest = "new", recent = "new", old = "old", oldest = "old", name = "name", az = "name", alpha = "name"})[v]
+			return x ~= nil, x
+		end
+		return false
+	end
+	if key == "sort" then
+		local x = (saved and SAVED_SORT or SORT_ALIASES)[v]
+		return x ~= nil, x
+	elseif key == "price_min" or key == "price_max" then
+		local n = tonumber(v)
+		if n and n >= 0 then return true, math.floor(n) end
+		return false
+	elseif key == "price" then
+		if v == "free" then return true, {min = 0, max = 0} end
+		local a, b = v:match("^(%d+)%-(%d+)$")
+		if a then
+			a, b = tonumber(a), tonumber(b)
+			if a > b then a, b = b, a end
+			return true, {min = a, max = b}
+		end
+		local n = v:match("^(%d+)$")
+		if n then n = tonumber(n); return true, {min = n, max = n} end
+		return false
+	elseif key == "creator" then
+		return val ~= "", val
+	elseif key == "is" then
+		if tab == "Saved" and (v == "fav" or v == "favorite" or v == "favorites" or v == "starred") then return true, "fav" end
+		if saved and (v == "free" or v == "paid" or v == "offsale" or v == "off") then return true, (v == "off" and "offsale" or v) end
+		return false
+	elseif saved then
+		return false
+	elseif key == "sale" then
+		if v == "on" or v == "only" then return true, "on" end
+		if v == "all" or v == "any" then return true, "all" end
+		return false
+	elseif key == "category" then
+		local x = CAT_ALIASES[v]; return x ~= nil, x
+	elseif key == "sales" then
+		local x = SALES_ALIASES[v]; return x ~= nil, x
+	elseif key == "period" then
+		local x = PERIOD_ALIASES[v]; return x ~= nil, x
+	elseif key == "limit" then
+		local n = tonumber(v)
+		if not n then return false end
+		local best = LIMITS[1]
+		for _, l in ipairs(LIMITS) do
+			if math.abs(l - n) < math.abs(best - n) then best = l end
+		end
+		return true, best
+	end
+	return false
+end
+
+local function compileQuery(tab, q)
+	local spec = {keyword = q.keyword, issues = {}}
+	for _, tg in ipairs(q.tags) do
+		local ok, v = interpretTag(tab, tg.key, tg.val)
+		if not ok then
+			spec.issues[#spec.issues + 1] = tg.key .. ":" .. tg.val
+		elseif tg.key == "sort" then spec.sort = v
+		elseif tg.key == "price_min" then spec.min = v
+		elseif tg.key == "price_max" then spec.max = v
+		elseif tg.key == "price" then spec.min, spec.max = v.min, v.max
+		elseif tg.key == "creator" then spec.creator = v
+		elseif tg.key == "sale" then spec.saleOnly = (v == "on")
+		elseif tg.key == "category" then spec.cat = v
+		elseif tg.key == "sales" then spec.sales = v
+		elseif tg.key == "period" then spec.period = v
+		elseif tg.key == "limit" then spec.limit = v
+		elseif tg.key == "is" then spec.is = v
+		end
+	end
+	return spec
+end
+
+local function buildParams(spec)
+	local p = CatalogSearchParams.new()
+	setParam(p, "SearchKeyword", spec.keyword or "")
+	local emoteType = enumItem("AvatarAssetType", "EmoteAnimation")
+	if emoteType then setParam(p, "AssetTypes", {emoteType}) end
+	local priceFiltered = spec.min ~= nil or spec.max ~= nil
+	setParam(p, "IncludeOffSale", (not spec.saleOnly) and not priceFiltered)
+	setParam(p, "Limit", spec.limit or 120)
+	local freeOnly = spec.max ~= nil and spec.max == 0
+	local sortName = spec.sort or (freeOnly and "PriceLowToHigh") or (((spec.keyword or "") == "") and "RecentlyCreated" or "Relevance")
+	local e = enumItem("CatalogSortType", sortName)
+	if e then setParam(p, "SortType", e) end
+	if spec.min and spec.min > 0 then setParam(p, "MinPrice", spec.min) end
+	if spec.max and spec.max > 0 then setParam(p, "MaxPrice", spec.max) end
+	if spec.creator then setParam(p, "CreatorName", spec.creator) end
+	if spec.cat then
+		local ce = enumItem("CatalogCategoryFilter", spec.cat)
+		if ce then setParam(p, "CategoryFilter", ce) end
+	end
+	local se = enumItem("SalesTypeFilter", spec.sales or "All")
+	if se then setParam(p, "SalesTypeFilter", se) end
+	if spec.period then
+		local pe = enumItem("CatalogSortAggregation", spec.period)
+		if pe then setParam(p, "SortAggregation", pe) end
+	end
+	return p
+end
+
+local priceTried = {}
+local function resolveUnknownPrices(items)
+	local queue = {}
+	for _, entry in ipairs(items) do
+		if type(entry) == "table" and entry.Id then
+			local key = tostring(entry.Id)
+			local mt = metaCache[key]
+			if not mt and entry.Kind then
+				mt = {kind = entry.Kind, amount = entry.Amount, creator = entry.Creator}
+				metaCache[key] = mt
+			end
+			if not (mt and mt.kind) or mt.kind == "unknown" then mt = seedMeta(entry) end
+			if (not (mt and mt.kind) or mt.kind == "unknown") and not priceTried[key] then
+				queue[#queue + 1] = key
+			end
+		end
+	end
+	if #queue == 0 then return end
+	local nextI, running = 1, 0
+	local function worker()
+		while true do
+			local key = queue[nextI]
+			if not key then break end
+			nextI += 1
+			local info
+			for attempt = 1, 2 do
+				local ok, res = pcall(function() return mps:GetProductInfo(tonumber(key), Enum.InfoType.Asset) end)
+				if ok and type(res) == "table" then info = res; break end
+				task.wait(0.4)
+			end
+			if info then
+				priceTried[key] = true
+				local mm = metaCache[key] or {}
+				local k, a = priceFromInfo(info)
+				mm.kind, mm.amount = k or "unknown", a
+				if not mm.creator and type(info.Creator) == "table" and info.Creator.Name then
+					mm.creator = tostring(info.Creator.Name)
+				end
+				metaCache[key] = mm
+			end
+		end
+		running -= 1
+	end
+	for _ = 1, math.min(12, #queue) do
+		running += 1
+		task.spawn(worker)
+	end
+	local t0 = os.clock()
+	while running > 0 and os.clock() - t0 < 15 do task.wait(0.05) end
+end
+
+local function passesClientFilter(entry, spec)
+	if type(entry) ~= "table" or not entry.Id then return false end
+	local mt = seedMeta(entry)
+	local wantPrice = spec and (spec.min ~= nil or spec.max ~= nil)
+	if wantPrice then
+		local kind = mt and mt.kind
+		local amt
+		if kind == "free" then amt = 0
+		elseif kind == "paid" then amt = mt.amount end
+		if amt == nil then return false end
+		if spec.min and amt < spec.min then return false end
+		if spec.max and amt > spec.max then return false end
+	end
+	return true
+end
+
+local function savedAmount(v)
+	local mt = metaCache[tostring(v.Id)]
+	local kind = (mt and mt.kind) or v.Kind
+	local amount = (mt and mt.amount) or v.Amount
+	if kind == "free" then return 0 end
+	if kind == "paid" then return amount end
+	return nil
+end
+
+local function extraFilter(v, spec)
+	if spec.is == "fav" and not v.Fav then return false end
+	if spec.is == "free" or spec.is == "paid" or spec.is == "offsale" then
+		local mt = metaCache[tostring(v.Id)]
+		local kind = (mt and mt.kind) or v.Kind
+		local want = spec.is == "offsale" and "off" or spec.is
+		if kind ~= want then return false end
+	end
+	return true
+end
+
+local function buildSavedList(spec)
+	local list = {}
+	local kw = string.lower(spec.keyword or "")
+	local cr = spec.creator and string.lower(spec.creator) or nil
+	for key, v in pairs(savedBookmarks) do
+		if type(v) == "table" and v.Id then
+			if not metaCache[key] and v.Kind then
+				metaCache[key] = {kind = v.Kind, amount = v.Amount, creator = v.Creator}
+			end
+			local ok = true
+			if kw ~= "" and not string.find(string.lower(v.Name or ""), kw, 1, true) then ok = false end
+			if ok and cr then
+				local mt = metaCache[key]
+				local c = string.lower((mt and mt.creator) or v.Creator or "")
+				if not string.find(c, cr, 1, true) then ok = false end
+			end
+			if ok and not extraFilter(v, spec) then ok = false end
+			if ok and (spec.min ~= nil or spec.max ~= nil) then
+				local a = savedAmount(v)
+				if a == nil then ok = false end
+				if ok and spec.min and a < spec.min then ok = false end
+				if ok and spec.max and a > spec.max then ok = false end
+			end
+			if ok then list[#list + 1] = v end
+		end
+	end
+	local function cmpTime(a, b)
+		local ta, tb = a.Time or 0, b.Time or 0
+		if ta ~= tb then return ta > tb end
+		return tostring(a.Id) < tostring(b.Id)
+	end
+	local mode = spec.sort or "fav"
+	table.sort(list, function(a, b)
+		if mode == "new" then return cmpTime(a, b)
+		elseif mode == "old" then
+			local ta, tb = a.Time or 0, b.Time or 0
+			if ta ~= tb then return ta < tb end
+			return tostring(a.Id) < tostring(b.Id)
+		elseif mode == "name" then
+			local na, nb = string.lower(a.Name or ""), string.lower(b.Name or "")
+			if na ~= nb then return na < nb end
+			return cmpTime(a, b)
+		elseif mode == "low" or mode == "high" then
+			local x, y = savedAmount(a), savedAmount(b)
+			if x == y then return cmpTime(a, b) end
+			if x == nil then return false end
+			if y == nil then return true end
+			if mode == "low" then return x < y end
+			return x > y
+		end
+		local fa, fb = a.Fav and true or false, b.Fav and true or false
+		if fa ~= fb then return fa end
+		return cmpTime(a, b)
+	end)
+	return list
+end
+
+local function buildHistoryList(spec)
+	local list = {}
+	local kw = string.lower(spec.keyword or "")
+	local cr = spec.creator and string.lower(spec.creator) or nil
+	for _, v in ipairs(historyList) do
+		local key = tostring(v.Id)
+		if not metaCache[key] and v.Kind then
+			metaCache[key] = {kind = v.Kind, amount = v.Amount, creator = v.Creator}
+		end
+		local ok = true
+		if kw ~= "" and not string.find(string.lower(v.Name or ""), kw, 1, true) then ok = false end
+		if ok and cr then
+			local mt = metaCache[key]
+			local c = string.lower((mt and mt.creator) or v.Creator or "")
+			if not string.find(c, cr, 1, true) then ok = false end
+		end
+		if ok and (spec.min ~= nil or spec.max ~= nil) then
+			local a = savedAmount(v)
+			if a == nil then ok = false end
+			if ok and spec.min and a < spec.min then ok = false end
+			if ok and spec.max and a > spec.max then ok = false end
+		end
+		if ok and not extraFilter(v, spec) then ok = false end
+		if ok then list[#list + 1] = v end
+	end
+	if spec.sort == "old" then
+		local rev = {}
+		for i = #list, 1, -1 do rev[#rev + 1] = list[i] end
+		list = rev
+	elseif spec.sort == "name" then
+		table.sort(list, function(a, b) return string.lower(a.Name or "") < string.lower(b.Name or "") end)
+	elseif spec.sort == "low" or spec.sort == "high" then
+		local asc = spec.sort == "low"
+		table.sort(list, function(a, b)
+			local pa, pb = savedAmount(a), savedAmount(b)
+			if pa == nil and pb == nil then return false end
+			if pa == nil then return false end
+			if pb == nil then return true end
+			if pa == pb then return false end
+			if asc then return pa < pb else return pa > pb end
+		end)
+	end
+	return list
+end
+
+
+------------------------------------------------------------------------
+-- Sit Edit: play a chosen emote instead of the normal sit pose
+------------------------------------------------------------------------
+local SIT_HEIGHT_MIN, SIT_HEIGHT_MAX = -2, 5
+local sitState = {track = nil, gen = 0, phys = nil, char = nil, hum = nil, offsetOn = false}
+
+-- Raise / lower the whole body by moving the Root joint (LowerTorso <-> HumanoidRootPart).
+-- Animations only write Transform, never C0, so this offset survives the animation.
+local rootJointOf = setmetatable({}, {__mode = "k"})
+local function findRootJoint(model)
+	local cached = rootJointOf[model]
+	if cached and cached.Parent then return cached end
+	local root = model and model:FindFirstChild("HumanoidRootPart")
+	if not root then return nil end
+	local j = model:FindFirstChild("Root", true) -- R15: LowerTorso.Root
+	if not (j and j:IsA("Motor6D") and j.Part0 == root) then
+		j = nil
+		for _, d in ipairs(model:GetDescendants()) do -- any other rig: the joint that hangs off the root part
+			if d:IsA("Motor6D") and d.Part0 == root then j = d; break end
+		end
+	end
+	if j then rootJointOf[model] = j end
+	return j
+end
+-- Lift the body by editing the Root joint's Transform AFTER the animator wrote it (every frame).
+-- Editing C0 did nothing on the real character, so this works on the animation output instead.
+local liftState = setmetatable({}, {__mode = "k"})
+local function nearCF(a, b)
+	return (a.Position - b.Position).Magnitude < 1e-4 and a.LookVector:Dot(b.LookVector) > 0.99999 and a.UpVector:Dot(b.UpVector) > 0.99999
+end
+local function liftRoot(model, offset)
+	local j = findRootJoint(model)
+	if not j then return false end
+	local st = liftState[j]
+	if not st then st = {}; liftState[j] = st end
+	local cur = j.Transform
+	-- if the animator wrote a new pose since our last write, that is the new original (never stack our own offset)
+	if not st.last or not nearCF(cur, st.last) then st.orig = cur end
+	local c0 = j.C0
+	local want = c0:Inverse() * CFrame.new(0, offset, 0) * c0 * st.orig
+	st.last = want
+	j.Transform = want
+	return true
+end
+local function clearLift(model)
+	local j = model and findRootJoint(model)
+	if j then liftState[j] = nil end
+end
+
+-- Keep the character from being knocked over by world physics while the sit emote plays.
+local NO_FALL_STATES = {
+	Enum.HumanoidStateType.FallingDown,
+	Enum.HumanoidStateType.Ragdoll,
+	Enum.HumanoidStateType.Physics,
+}
+
+local function sitPhysicsOff()
+	local ph = sitState.phys
+	sitState.phys = nil
+	if not ph then return end
+	for _, c in ipairs(ph.conns) do pcall(function() c:Disconnect() end) end
+	local hum = sitState.hum
+	if hum and hum.Parent then
+		for st, was in pairs(ph.states) do pcall(function() hum:SetStateEnabled(st, was) end) end
+	end
+	for part, old in pairs(ph.parts) do
+		if part.Parent then pcall(function() part.Massless = old.Massless; part.CanCollide = old.CanCollide end) end
+	end
+end
+
+local function sitPhysicsOn(char, hum)
+	if sitState.phys then return end
+	local ph = {states = {}, parts = {}, list = {}, conns = {}}
+	for _, st in ipairs(NO_FALL_STATES) do
+		local ok, was = pcall(function() return hum:GetStateEnabled(st) end)
+		if ok then ph.states[st] = was else ph.states[st] = true end
+		pcall(function() hum:SetStateEnabled(st, false) end)
+	end
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local function grab(p)
+		-- the root part is left completely alone: it is what holds you up on the ground / the seat
+		if not p:IsA("BasePart") or p == root or ph.parts[p] then return end
+		ph.parts[p] = {Massless = p.Massless, CanCollide = p.CanCollide}
+		ph.list[#ph.list + 1] = p
+		p.Massless = true -- a light character can't tip the seat over
+		p.CanCollide = false
+	end
+	for _, d in ipairs(char:GetDescendants()) do grab(d) end
+	ph.conns[#ph.conns + 1] = char.DescendantAdded:Connect(grab)
+	-- the Humanoid turns collisions back on every physics step, so switch them off again right before each one
+	ph.conns[#ph.conns + 1] = rs.Stepped:Connect(function()
+		for _, p in ipairs(ph.list) do
+			if p.Parent and p.CanCollide then p.CanCollide = false end
+		end
+	end)
+	sitState.phys = ph
+end
+
+-- Invisible platform (local only) under a character that sits without a seat. It stands on the ground
+-- plus the sit height, so the root part rests on it and the whole body sits higher.
+local function destroySitPlatform()
+	local p = sitState.platform
+	sitState.platform = nil
+	if p then pcall(function() p:Destroy() end) end
+end
+local function updateSitPlatform(char, root, h)
+	local p = sitState.platform
+	if not p or not p.Parent then
+		p = Instance.new("Part")
+		p.Name = "ESSitPlatform"
+		p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch = true, true, false, false
+		p.Transparency = 1
+		p.Size = Vector3.new(5, 0.5, 5)
+		p.Parent = workspace
+		sitState.platform = p
+	end
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = {char, p}
+	local hit = workspace:Raycast(root.Position, Vector3.new(0, -60, 0), rp)
+	if not hit then return end
+	-- the top may only be a hair above the root part's bottom, so a big height lifts you smoothly instead of flinging you
+	local rootBottom = root.Position.Y - root.Size.Y / 2
+	local top = math.max(hit.Position.Y, math.min(hit.Position.Y + h, rootBottom + 0.1))
+	p.CFrame = CFrame.new(root.Position.X, top - 0.25, root.Position.Z)
+end
+
+local function stopSitEmote(fade)
+	sitState.gen += 1
+	local tr = sitState.track
+	sitState.track = nil
+	if tr then pcall(function() tr:Stop(fade or 0.2) end) end
+	sitPhysicsOff()
+	destroySitPlatform()
+	if sitState.offsetOn then
+		sitState.offsetOn = false
+		if sitState.char and sitState.char.Parent then pcall(clearLift, sitState.char) end
+	end
+end
+
+local function startSitEmote()
+	local se = scriptSettings.sitEmote
+	if not scriptSettings.sitEnabled or type(se) ~= "table" or not se.Id then return end
+	local animator, hum = getCharacterAnimator()
+	if not animator or not hum or hum.RigType == Enum.HumanoidRigType.R6 then return end
+	stopSitEmote(0.1)
+	-- Sit Edit only works when sitting freely. On a seat / vehicle keep the default sit.
+	if hum.SeatPart then return end
+	local myGen = sitState.gen
+	sitState.char, sitState.hum = hum.Parent, hum
+	sitPhysicsOn(hum.Parent, hum)
+	task.spawn(function()
+		for attempt = 1, 2 do
+			local list
+			list = resolveTracks({Id = se.Id, Name = se.Name}, attempt)
+			preloadAnimations(list)
+			for _, anim in ipairs(list) do
+				local tr = loadAndPlay(animator, anim, true)
+				if myGen ~= sitState.gen or not hum.Sit or hum.SeatPart then
+					if tr then pcall(function() tr:Stop(0) end) end
+					return
+				end
+				if tr then
+					sitState.track = tr
+					sitState.offsetOn = true
+					return
+				end
+			end
+			clearAssetCache(se.Id)
+		end
+	end)
+end
+
+-- keep the chosen sit height applied (the slider changes it live) and keep the humanoid seated
+local function sitFrame(doPlatform)
+	-- 1) sit height: while sitting and one of our emotes is playing
+	local char = lp.Character
+	local hum0 = char and char:FindFirstChildOfClass("Humanoid")
+	local et = emoteState.track
+	local playing = sitState.offsetOn or (et ~= nil and et.IsPlaying)
+	local off = math.clamp(scriptSettings.sitHeight or 0, SIT_HEIGHT_MIN, SIT_HEIGHT_MAX)
+	local root = hum0 and hum0.RootPart
+	if hum0 and root and hum0.Sit and playing then
+		if hum0.SeatPart then
+			-- on a seat / vehicle Sit Edit is off: go back to the default sit pose
+			destroySitPlatform()
+			if sitState.lifted then pcall(clearLift, sitState.lifted); sitState.lifted = nil end
+			if sitState.track or sitState.phys then stopSitEmote(0.2) end
+		else
+			-- no seat: stand the character on an invisible platform (raising only)
+			if sitState.lifted then pcall(clearLift, sitState.lifted); sitState.lifted = nil end
+			if off > 0.01 then
+				if doPlatform == true then updateSitPlatform(char, root, off) end
+			else
+				destroySitPlatform()
+			end
+		end
+	else
+		destroySitPlatform()
+		if sitState.lifted then
+			pcall(clearLift, sitState.lifted)
+			sitState.lifted = nil
+		end
+	end
+	-- 2) keep the humanoid seated while the sit emote is active
+	local hum = sitState.hum
+	if sitState.phys and hum and hum.Parent and hum.Sit and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Seated then
+		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Seated) end)
+	end
+end
+track(rs.Heartbeat:Connect(function() sitFrame(false) end))
+track(rs.Stepped:Connect(function() sitFrame(true) end)) -- right after the animator, before physics
+track(rs.RenderStepped:Connect(function() sitFrame(false) end))
+
+-- re-evaluate right now (after changing the setting or the chosen emote)
+local function refreshSit()
+	local char = lp.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Sit and not hum.SeatPart and scriptSettings.sitEnabled and type(scriptSettings.sitEmote) == "table" then
+		startSitEmote()
+	else
+		stopSitEmote(0.2)
+	end
+end
+
+local function hookSit(char)
+	task.spawn(function()
+		local hum = char:WaitForChild("Humanoid", 10)
+		if not hum then return end
+		track(hum.Seated:Connect(function(active, seat)
+			if active and not seat and not hum.SeatPart then startSitEmote() else stopSitEmote(0.2) end
+		end))
+		-- sat freely, then moved onto a seat / vehicle (or got off it while still sitting)
+		track(hum:GetPropertyChangedSignal("SeatPart"):Connect(function()
+			if hum.SeatPart then stopSitEmote(0.2) elseif hum.Sit then startSitEmote() end
+		end))
+		if hum.Sit and not hum.SeatPart then startSitEmote() end
+	end)
+end
+track(lp.CharacterAdded:Connect(function(char)
+	stopSitEmote(0)
+	hookSit(char)
+end))
+if lp.Character then hookSit(lp.Character) end
+
+-- Chat "sit": when YOU send a message whose first word is "sit", your character sits down.
+local lastChatSit = 0
+local function chatSit(msg)
+	if type(msg) ~= "string" then return end
+	local w = msg:match("^%s*(%S+)")
+	if not w or w:gsub("[%p]+$", ""):lower() ~= "sit" then return end
+	if os.clock() - lastChatSit < 0.5 then return end -- Chatted + TextChatService can both fire
+	lastChatSit = os.clock()
+	local char = lp.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 and not hum.Sit then
+		pcall(function() hum.Sit = true end)
+	end
+end
+track(lp.Chatted:Connect(chatSit))
+pcall(function()
+	local tcs = game:GetService("TextChatService")
+	track(tcs.MessageReceived:Connect(function(m)
+		if m.TextSource and m.TextSource.UserId == lp.UserId then chatSit(m.Text) end
+	end))
+end)
+
+local uiOk, uiErr = pcall(function()
+
+local PAD, TOPH = s(12), s(50)
+local W, H = s(W0), s(H0)
+local BODY_H = H - TOPH - PAD
+local LW, GAP = s(420), s(12)
+local RW = W - PAD * 2 - LW - GAP
+local CHIP_Y, CHIP_H, TAG_Y, TAG_H, GRID_Y, FOOT_H = s(42), s(28), s(76), s(44), s(126), s(34)
+local GRID_H = BODY_H - GRID_Y - FOOT_H - s(4)
+local COLS, ROWS = 3, 1
+local PER_PAGE = 3
+
+local CPAD = s(8)
+local CW = math.floor((LW - CPAD * (COLS + 1)) / COLS)
+local GRID_AVAIL_H = GRID_H - CPAD * (ROWS + 1)
+local CH = math.min(math.floor(GRID_AVAIL_H / ROWS), s(200))
+local AH = s(28)
+
+local playerGui = lp:WaitForChild("PlayerGui", 10) or lp:FindFirstChildOfClass("PlayerGui")
+local parentCandidates = {}
+if playerGui then parentCandidates[#parentCandidates + 1] = playerGui end
+pcall(function()
+	if typeof(gethui) == "function" then
+		local h = gethui()
+		if h then parentCandidates[#parentCandidates + 1] = h end
+	end
+end)
+pcall(function() parentCandidates[#parentCandidates + 1] = game:GetService("CoreGui") end)
+
+pcall(function()
+	if playerGui and playerGui:FindFirstChild("EmoteStudioGui") then playerGui.EmoteStudioGui:Destroy() end
+	local cg = game:GetService("CoreGui")
+	if cg and cg:FindFirstChild("EmoteStudioGui") then cg.EmoteStudioGui:Destroy() end
+end)
+
+local g = Instance.new("ScreenGui")
+g.Name = "EmoteStudioGui"
+g.ResetOnSpawn = false
+g.IgnoreGuiInset = true
+g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+g.DisplayOrder = 998
+
+local parented = false
+for _, p in ipairs(parentCandidates) do
+	local okP = pcall(function() g.Parent = p end)
+	if okP and g.Parent == p then parented = true; break end
+end
+if not parented then
+	pcall(function() g.Parent = lp:WaitForChild("PlayerGui") end)
+end
+
+local mf = new("Frame", {
+	Name = "Main",
+	Size = UDim2.fromOffset(W, H),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, s(24), 0.5, s(24)),
+	BackgroundColor3 = C.bg,
+	BackgroundTransparency = 0.15,
+	BorderSizePixel = 0,
+	ClipsDescendants = true,
+	Active = true,
+	Visible = true,
+}, g)
+corner(mf, s(16))
+local resizeScale = new("UIScale", {Scale = math.clamp(tonumber(scriptSettings.guiScale) or 1, 0.6, 1.6)}, mf)
+stroke(mf, C.stroke, 1, 0.35)
+
+local topLine = new("Frame", {Size = UDim2.new(1, 0, 0, s(2)), BackgroundColor3 = C.accent2, BackgroundTransparency = 0.3, BorderSizePixel = 0, ZIndex = 3}, mf)
+
+local top = new("Frame", {Name = "Top", Size = UDim2.new(1, 0, 0, TOPH), BackgroundTransparency = 1, Active = true}, mf)
+local logo = new("Frame", {Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(0, PAD, 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = C.surfaceHi, BackgroundTransparency = 0.1, BorderSizePixel = 0}, top)
+corner(logo, s(9))
+new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "E", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text}, logo)
+new("TextLabel", {Position = UDim2.fromOffset(PAD + s(42), s(8)), Size = UDim2.fromOffset(s(170), s(20)), BackgroundTransparency = 1, Text = "Emote Studio", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left}, top)
+new("TextLabel", {Position = UDim2.fromOffset(PAD + s(42), s(28)), Size = UDim2.fromOffset(s(170), s(16)), BackgroundTransparency = 1, Text = "FE Emotes   v2.4", Font = Enum.Font.Gotham, TextSize = s(13), TextColor3 = C.textMuted, TextXAlignment = Enum.TextXAlignment.Left}, top)
+
+local seg = new("Frame", {Position = UDim2.fromOffset(PAD + s(212), math.floor((TOPH - s(34)) / 2)), Size = UDim2.fromOffset(s(300), s(34)), BackgroundColor3 = C.surface, BackgroundTransparency = 0.2, BorderSizePixel = 0}, top)
+corner(seg, s(10))
+local tabIndicator = new("Frame", {Position = UDim2.new(0, s(2), 0, s(2)), Size = UDim2.new(1 / 4, -s(3), 1, -s(4)), BackgroundColor3 = C.surfaceHi, BackgroundTransparency = 0.05, BorderSizePixel = 0, ZIndex = 1}, seg)
+corner(tabIndicator, s(8))
+local tabDiscover = mkBtn(seg, {Text = "Discover", Size = UDim2.fromScale(1 / 4, 1), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.text)
+local tabSaved = mkBtn(seg, {Text = "Saved", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(1 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
+local tabRecent = mkBtn(seg, {Text = "Recent", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(2 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
+local tabSit = mkBtn(seg, {Text = "Sit Edit", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(3 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
+
+local closeBtn = mkBtn(top, {Text = "×", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(30), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(20)}, C.surface, 0.2, C.textDim)
+corner(closeBtn, s(8))
+local minBtn = mkBtn(top, {Text = "–", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(66), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(18)}, C.surface, 0.2, C.textDim)
+corner(minBtn, s(8))
+
+local left = new("Frame", {Position = UDim2.fromOffset(PAD, TOPH), Size = UDim2.fromOffset(LW, BODY_H), BackgroundTransparency = 1}, mf)
+
+local helpW, searchW, gap4 = s(38), s(86), s(6)
+local sbW = LW - helpW - searchW - gap4 * 2
+local sbBox = new("Frame", {Size = UDim2.fromOffset(sbW, s(38)), BackgroundColor3 = C.surface, BackgroundTransparency = 0.25, BorderSizePixel = 0}, left)
+corner(sbBox, s(10))
+stroke(sbBox, C.stroke, 1, 0.55)
+local sb = new("TextBox", {
+	Size = UDim2.new(1, -s(44), 1, 0), Position = UDim2.fromOffset(s(14), 0), BackgroundTransparency = 1, Text = "",
+	PlaceholderText = "Search emotes…  try dance sort:mostfavorited",
+	ClearTextOnFocus = false, Font = Enum.Font.Gotham, TextSize = s(15),
+	TextColor3 = C.text, PlaceholderColor3 = C.textMuted, TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true,
+}, sbBox)
+local clearBtn = mkBtn(sbBox, {Text = "×", Size = UDim2.fromOffset(s(26), s(26)), Position = UDim2.new(1, -s(30), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(17), Visible = false}, C.surfaceHi, 0.35, C.textDim)
+round(clearBtn)
+local searchBtn = mkBtn(left, {Text = "Search", Size = UDim2.fromOffset(searchW, s(38)), Position = UDim2.fromOffset(sbW + gap4, 0), TextSize = s(15)}, C.surfaceHi, 0.15, C.text)
+corner(searchBtn, s(10))
+local helpBtn = mkBtn(left, {Text = "?", Size = UDim2.fromOffset(helpW, s(38)), Position = UDim2.fromOffset(sbW + gap4 * 2 + searchW, 0), TextSize = s(16)}, C.surface, 0.25, C.textDim)
+corner(helpBtn, s(10))
+
+local settingsBtn = mkBtn(top, {Text = "⚙", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(102), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(18)}, C.surface, 0.2, C.textDim)
+corner(settingsBtn, s(8))
+
+local function mkRow(y, h)
+	local row = new("ScrollingFrame", {
+		Position = UDim2.fromOffset(0, y), Size = UDim2.fromOffset(LW, h), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 0, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.X,
+		ScrollingDirection = Enum.ScrollingDirection.X, ZIndex = 2,
+	}, left)
+	new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, s(6)), SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = Enum.VerticalAlignment.Center}, row)
+	return row
+end
+local chipsRow = mkRow(CHIP_Y, CHIP_H)
+local tagsRow = mkRow(TAG_Y, TAG_H)
+
+local tagHint = new("TextLabel", {
+	Name = "TagHint",
+	Position = UDim2.fromOffset(0, TAG_Y),
+	Size = UDim2.fromOffset(LW, TAG_H),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	Text = "No filters  ·  press  ?  to see all search tags",
+	Font = Enum.Font.GothamBold,
+	TextScaled = true,
+	TextColor3 = C.textDim,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	TextYAlignment = Enum.TextYAlignment.Center,
+	TextWrapped = true,
+	ZIndex = 6,
+}, left)
+new("UITextSizeConstraint", {MaxTextSize = s(28), MinTextSize = s(14)}, tagHint)
+
+local gridHolder = new("Frame", {Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.panel, BackgroundTransparency = 0.55, BorderSizePixel = 0, ClipsDescendants = true}, left)
+corner(gridHolder, s(12)); stroke(gridHolder, C.stroke, 1, 0.7)
+new("UIGridLayout", {
+	CellSize = UDim2.fromOffset(CW, CH),
+	CellPadding = UDim2.fromOffset(CPAD, CPAD),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	FillDirectionMaxCells = COLS,
+	HorizontalAlignment = Enum.HorizontalAlignment.Center,
+	VerticalAlignment = Enum.VerticalAlignment.Center,
+}, gridHolder)
+local gridMsg = new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", Font = Enum.Font.GothamSemibold, TextSize = s(15), TextColor3 = C.textMuted, Visible = false, ZIndex = 2}, left)
+gridMsg.Position = UDim2.fromOffset(0, GRID_Y)
+gridMsg.Size = UDim2.fromOffset(LW, GRID_H)
+
+local helpPanel = new("Frame", {Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.overlay, BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ClipsDescendants = true, ZIndex = 20}, left)
+corner(helpPanel, s(12))
+local helpScroll = new("ScrollingFrame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = s(3), ScrollBarImageColor3 = C.surfaceHi, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 21}, helpPanel)
+local HELP_TEXT = table.concat({
+	'<b>Search tags</b>  <font color="#9AA1B8">type, press Enter</font>',
+	'',
+	'<font color="#B0B0B2">sort:</font>  relevance  newest  mostfavorited  bestselling  price_low_to_high  price_high_to_low',
+	'<font color="#B0B0B2">price_min:</font> 50   <font color="#B0B0B2">price_max:</font> 500   <font color="#B0B0B2">price:</font> 100-500  or  free',
+	'<font color="#B0B0B2">creator:</font> Roblox   or   creator:"Group Name"',
+	'<font color="#B0B0B2">sale:</font> on (hide off-sale)   all',
+	'<font color="#B0B0B2">category:</font> featured  collectibles  community  premium  recommended',
+	'<font color="#B0B0B2">sales:</font> collectibles  premium  all',
+	'<font color="#B0B0B2">period:</font> day  week  month  alltime',
+	'<font color="#B0B0B2">limit:</font> 10  28  30  60  120',
+	'',
+	'<i>Underscores work as spaces in tag values:</i>  sort:price_high_to_low',
+	'',
+	'<b>Saved tab</b>',
+	'<font color="#B0B0B2">sort:</font> newest  oldest  name  price_low_to_high  price_high_to_low  favorites',
+	'<font color="#B0B0B2">is:</font> favorite  free  paid  offsale',
+	'<font color="#B0B0B2">Recent tab:</font> same filters except is:favorite',
+	'',
+	'<b>Playing emotes</b>',
+	'Click a card to preview the emote, then press <b>Play Emote</b> (or the Play button on the card). Press <b>Stop</b> to end it. Emotes also stop when you move or jump. Loop, speed and the stop-on-move behaviour can be changed in the ⚙ settings.',
+	'',
+	'<font color="#B0B0B2">Tab</font>  autocomplete the highlighted suggestion',
+	'Example:  <i>dance sort:mostfavorited price:free</i>',
+}, "\n")
+local helpText = new("TextLabel", {
+	Position = UDim2.fromOffset(s(14), s(12)), Size = UDim2.new(1, -s(28), 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+	RichText = true, Text = HELP_TEXT, TextWrapped = true, Font = Enum.Font.Gotham, TextSize = s(15), TextColor3 = C.text, TextTransparency = 1,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 22,
+}, helpScroll)
+
+local settingsPanel = new("Frame", {Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.overlay, BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ClipsDescendants = true, ZIndex = 20}, left)
+corner(settingsPanel, s(12))
+stroke(settingsPanel, C.stroke, 1, 0.2)
+local setScroll = new("ScrollingFrame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = s(3), ScrollBarImageColor3 = C.surfaceHi, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 21}, settingsPanel)
+pad(setScroll, s(14), s(14), s(10), s(10))
+
+local function addSettingLabel(text, y)
+    local lbl = new("TextLabel", {Position = UDim2.fromOffset(0, y), Size = UDim2.new(1, 0, 0, s(20)), BackgroundTransparency = 1, Text = text, Font = Enum.Font.GothamBold, TextSize = s(15), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 22}, setScroll)
+    return lbl
+end
+
+local function createSlider(parent, label, minVal, maxVal, currentVal, yPos, callback, step)
+    local row = new("Frame", {Position = UDim2.fromOffset(0, yPos), Size = UDim2.new(1, 0, 0, s(40)), BackgroundTransparency = 1, ZIndex = 22}, parent)
+    if label ~= "" then
+        new("TextLabel", {Size = UDim2.new(1, 0, 0, s(20)), BackgroundTransparency = 1, Text = label, Font = Enum.Font.Gotham, TextSize = s(14), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 22}, row)
+    end
+    local bg = new("Frame", {Position = UDim2.fromOffset(0, label ~= "" and s(22) or s(5)), Size = UDim2.new(0.7, 0, 0, s(10)), BackgroundColor3 = C.surfaceHi, ZIndex = 22}, row)
+    round(bg)
+    local pct = (currentVal - minVal) / (maxVal - minVal)
+    local fill = new("Frame", {Size = UDim2.new(pct, 0, 1, 0), BackgroundColor3 = C.accent2, ZIndex = 23}, bg)
+    round(fill)
+    local knob = new("Frame", {Size = UDim2.fromOffset(s(16), s(16)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(pct, 0, 0.5, 0), BackgroundColor3 = WHITE, ZIndex = 24}, bg)
+    round(knob)
+    
+    local valLbl = new("TextLabel", {Position = UDim2.new(0.72, 0, 0, label ~= "" and s(17) or s(0)), Size = UDim2.new(0.28, 0, 0, s(20)), BackgroundTransparency = 1, Text = string.format("x%.2f", currentVal), Font = Enum.Font.GothamBold, TextSize = s(13), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 22}, row)
+    
+    local dragging = false
+    knob.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragging = true end
+    end)
+    track(uis.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragging = false end
+    end))
+    track(uis.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local posX = math.clamp(input.Position.X - bg.AbsolutePosition.X, 0, bg.AbsoluteSize.X)
+            local p = posX / bg.AbsoluteSize.X
+            local val = minVal + p * (maxVal - minVal)
+            if step then
+                val = math.clamp(math.floor(val / step + 0.5) * step, minVal, maxVal)
+                p = (val - minVal) / (maxVal - minVal)
+            end
+            fill.Size = UDim2.new(p, 0, 1, 0)
+            knob.Position = UDim2.new(p, 0, 0.5, 0)
+            valLbl.Text = string.format("x%.2f", val)
+            callback(val)
+        end
+    end))
+    -- set the slider from code (the +/- buttons) without firing the callback
+    local function setValue(val)
+        val = math.clamp(val, minVal, maxVal)
+        local p = (val - minVal) / (maxVal - minVal)
+        fill.Size = UDim2.new(p, 0, 1, 0)
+        knob.Position = UDim2.new(p, 0, 0.5, 0)
+        valLbl.Text = string.format("x%.2f", val)
+    end
+    return row, setValue
+end
+
+local helpOpen, settingsOpen = false, false
+local onSpeedChanged
+local logOpen = false
+local mailBtn = mkBtn(top, {Text = "✉", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(138), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(17)}, C.surface, 0.2, C.textDim)
+corner(mailBtn, s(8))
+local logPanel = new("Frame", {Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.overlay, BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ClipsDescendants = true, ZIndex = 20}, left)
+corner(logPanel, s(12)); stroke(logPanel, C.stroke, 1, 0.2)
+local logScroll = new("ScrollingFrame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = s(3), ScrollBarImageColor3 = C.surfaceHi, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 21}, logPanel)
+pad(logScroll, s(14), s(14), s(10), s(10))
+local LOG_TEXT = table.concat({
+	'<b>What\'s new</b>',
+	'',
+	'<b>v2.4</b>',
+	'•  <b>Sit Edit only works when sitting freely.</b> If you sit on a seat or a vehicle, your character goes back to the default sit pose (no emote, no sit height).',
+	'•  Added a note about this in the Sit Edit tab.',
+	'•  <b>Emote speed +/- buttons.</b> Fine-tune the speed in steps of 0.05 in ⚙ settings. The speed can now go down to <b>x0</b>, which freezes (pauses) the emote.',
+	'•  <b>Chat to sit.</b> Send a message that starts with the word <b>sit</b> and your character sits down. Only the first word counts.',
+	'•  The update log now opens by itself when the script starts.',
+	'',
+	'<b>v2.3</b>',
+	'•  <b>Sit Edit: no more falling over.</b> While your sit emote plays, game physics can no longer knock your character down (limbs don\'t collide, lighter body, fall/ragdoll states off).',
+	'•  <b>Sit height slider.</b> Raise or lower the sit animation. Tap the value to reset it.',
+	'',
+	'<b>v2.2</b>',
+	'•  <b>New tab: Sit Edit.</b> Pick any emote and your character will do it whenever it sits down, instead of the normal sit pose. Choose an emote, press <b>Set as Sit Emote</b>, then sit.',
+	'•  The logo now says E.',
+	'',
+	'<b>v2.1</b>',
+	'•  <b>Resize the window</b> – drag the little corner at the bottom right to make it bigger or smaller. It remembers your size.',
+	'•  <b>✕ now fully closes the script.</b> Want to just hide it? Use <b>–</b> (or press Right Ctrl).',
+	'•  Emote previews show your full outfit again.',
+	'•  Switching pages is smoother.',
+	'•  Works side by side with Animation Studio. They no longer get in each other\'s way.',
+	'',
+	'<b>v2.0</b>',
+	'•  Brand new! Search the catalog for emotes, preview them, and play them on your character.',
+	'•  Press <b>Play Emote</b> to start and <b>Stop</b> to end.',
+	'•  Emotes stop when you walk or jump, like real ones. You can turn this off in ⚙.',
+	'•  <b>Loop</b> and <b>Speed</b> are in ⚙ settings.',
+	'•  <b>Saved</b> keeps your favorites. <b>Recent</b> shows what you played lately.',
+	'',
+	'<font color="#9AA1B8">Tip: tap ? to learn how to search.</font>',
+}, "\n")
+local logText = new("TextLabel", {
+	Position = UDim2.fromOffset(s(14), s(12)), Size = UDim2.new(1, -s(28), 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+	RichText = true, Text = LOG_TEXT, TextWrapped = true, Font = Enum.Font.Gotham, TextSize = s(15), TextColor3 = C.text, TextTransparency = 1,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 22,
+}, logScroll)
+local function setLogOpen(v)
+	logOpen = v
+	if v then
+		helpOpen, settingsOpen = false, false
+		helpPanel.Visible, settingsPanel.Visible = false, false
+		logPanel.Visible = true
+		tw(logPanel, 0.2, {BackgroundTransparency = 0.15})
+		tw(logText, 0.22, {TextTransparency = 0})
+		setBtn(mailBtn, C.surfaceHi, 0.1, C.text)
+		setBtn(helpBtn, C.surface, 0.25, C.textDim)
+		setBtn(settingsBtn, C.surface, 0.2, C.textDim)
+	else
+		tw(logPanel, 0.18, {BackgroundTransparency = 1})
+		tw(logText, 0.18, {TextTransparency = 1})
+		task.delay(0.2, function()
+			if not logOpen then logPanel.Visible = false end
+		end)
+		setBtn(mailBtn, C.surface, 0.2, C.textDim)
+	end
+end
+mailBtn.MouseButton1Click:Connect(function() setLogOpen(not logOpen) end)
+
+local sitPanel = new("Frame", {
+	Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.panel, BackgroundTransparency = 0.55,
+	BorderSizePixel = 0, Visible = false, ClipsDescendants = true, ZIndex = 2,
+}, left)
+corner(sitPanel, s(12)); stroke(sitPanel, C.stroke, 1, 0.7)
+local SP = s(14)
+new("TextLabel", {
+	Position = UDim2.fromOffset(SP, s(8)), Size = UDim2.fromOffset(LW - SP * 2, s(22)), BackgroundTransparency = 1, Text = "Sit Edit",
+	Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
+}, sitPanel)
+new("TextLabel", {
+	Position = UDim2.fromOffset(SP, s(28)), Size = UDim2.fromOffset(LW - SP * 2, s(30)), BackgroundTransparency = 1,
+	Text = "Play an emote instead of the normal sit pose. Pick one, press \"Set as Sit Emote\", then adjust the sit height below.",
+	Font = Enum.Font.Gotham, TextSize = s(12), TextColor3 = C.textDim, TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
+}, sitPanel)
+local sitCurrent = new("TextLabel", {
+	Position = UDim2.fromOffset(SP, s(60)), Size = UDim2.fromOffset(LW - SP * 2, s(18)), BackgroundTransparency = 1, Text = "",
+	Font = Enum.Font.GothamBold, TextSize = s(13), TextColor3 = C.text, TextTruncate = Enum.TextTruncate.AtEnd,
+	TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
+}, sitPanel)
+new("TextLabel", {
+	Position = UDim2.fromOffset(SP, s(82)), Size = UDim2.fromOffset(LW - SP * 2 - s(60), s(26)), BackgroundTransparency = 1, Text = "Use emote when sitting",
+	Font = Enum.Font.Gotham, TextSize = s(14), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
+}, sitPanel)
+local sitToggle = mkBtn(sitPanel, {Text = "ON", Size = UDim2.fromOffset(s(50), s(26)), Position = UDim2.fromOffset(LW - SP - s(50), s(82)), TextSize = s(14), ZIndex = 3}, C.accent2, 0, Color3.new(0, 0, 0))
+corner(sitToggle, s(6))
+
+local onSitHeightChanged, onSitPreview -- assigned further down (they need the preview viewport)
+do
+-- Sit height slider (raises / lowers the sit animation)
+local sitHeightLbl = new("TextLabel", {
+	Position = UDim2.fromOffset(SP, s(112)), Size = UDim2.fromOffset(LW - SP * 2 - s(80), s(18)), BackgroundTransparency = 1,
+	Text = "Sit height  (+ raises, tap value to reset)", Font = Enum.Font.Gotham, TextSize = s(13), TextColor3 = C.textDim,
+	TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
+}, sitPanel)
+local sitHeightVal = mkBtn(sitPanel, {Text = "0.00", Size = UDim2.fromOffset(s(66), s(22)), Position = UDim2.fromOffset(LW - SP - s(66), s(110)), TextSize = s(13), ZIndex = 3}, C.surface, 0.25, C.text)
+corner(sitHeightVal, s(6))
+local sitMinus = mkBtn(sitPanel, {Text = "−", Size = UDim2.fromOffset(s(28), s(24)), Position = UDim2.fromOffset(SP, s(133)), TextSize = s(16), ZIndex = 3}, C.surfaceHi, 0.2, C.text)
+corner(sitMinus, s(6))
+local sitPlus = mkBtn(sitPanel, {Text = "+", Size = UDim2.fromOffset(s(28), s(24)), Position = UDim2.fromOffset(LW - SP - s(28), s(133)), TextSize = s(16), ZIndex = 3}, C.surfaceHi, 0.2, C.text)
+corner(sitPlus, s(6))
+local sitSliderHit = new("Frame", {
+	Position = UDim2.fromOffset(SP + s(36), s(134)), Size = UDim2.fromOffset(LW - SP * 2 - s(72), s(22)), BackgroundTransparency = 1, Active = true, ZIndex = 3,
+}, sitPanel)
+local sitSliderBar = new("Frame", {
+	AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(1, 0, 0, s(8)),
+	BackgroundColor3 = C.surfaceHi, BorderSizePixel = 0, ZIndex = 3,
+}, sitSliderHit)
+round(sitSliderBar)
+new("Frame", { -- zero mark
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(-SIT_HEIGHT_MIN / (SIT_HEIGHT_MAX - SIT_HEIGHT_MIN), 0, 0.5, 0),
+	Size = UDim2.fromOffset(s(2), s(14)), BackgroundColor3 = C.textMuted, BorderSizePixel = 0, ZIndex = 4,
+}, sitSliderHit)
+local sitSliderKnob = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.fromOffset(s(16), s(16)),
+	BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 5,
+}, sitSliderHit)
+round(sitSliderKnob)
+
+local function setSitHeightUI()
+	local h = scriptSettings.sitHeight or 0
+	local p = (h - SIT_HEIGHT_MIN) / (SIT_HEIGHT_MAX - SIT_HEIGHT_MIN)
+	sitSliderKnob.Position = UDim2.new(math.clamp(p, 0, 1), 0, 0.5, 0)
+	sitHeightVal.Text = string.format("%+.2f", h)
+end
+local sitDragging = false
+local function sitApply(h)
+	h = math.clamp(math.floor(h / 0.05 + 0.5) * 0.05, SIT_HEIGHT_MIN, SIT_HEIGHT_MAX)
+	if math.abs(h) < 0.025 then h = 0 end
+	scriptSettings.sitHeight = h
+	setSitHeightUI()
+	if onSitHeightChanged then onSitHeightChanged() end
+end
+local function sitSliderSet(x)
+	local w = math.max(sitSliderHit.AbsoluteSize.X, 1)
+	local p = math.clamp((x - sitSliderHit.AbsolutePosition.X) / w, 0, 1)
+	sitApply(SIT_HEIGHT_MIN + p * (SIT_HEIGHT_MAX - SIT_HEIGHT_MIN))
+end
+sitMinus.MouseButton1Click:Connect(function() sitApply((scriptSettings.sitHeight or 0) - 0.1); saveSettings() end)
+sitPlus.MouseButton1Click:Connect(function() sitApply((scriptSettings.sitHeight or 0) + 0.1); saveSettings() end)
+local function isPress(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+sitSliderHit.InputBegan:Connect(function(i)
+	if isPress(i) then sitDragging = true; sitSliderSet(i.Position.X) end
+end)
+track(uis.InputChanged:Connect(function(i)
+	if sitDragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+		sitSliderSet(i.Position.X)
+	end
+end))
+track(uis.InputEnded:Connect(function(i)
+	if sitDragging and isPress(i) then sitDragging = false; saveSettings() end
+end))
+sitHeightVal.MouseButton1Click:Connect(function()
+	scriptSettings.sitHeight = 0
+	saveSettings()
+	setSitHeightUI()
+	if onSitHeightChanged then onSitHeightChanged() end
+end)
+setSitHeightUI()
+end
+
+local sitHalf = math.floor((LW - SP * 2 - s(10)) / 2)
+local sitTestBtn = mkBtn(sitPanel, {Text = "▶ Preview", Size = UDim2.fromOffset(sitHalf, s(30)), Position = UDim2.fromOffset(SP, s(164)), TextSize = s(14), ZIndex = 3}, C.surfaceHi, 0.15, C.text)
+corner(sitTestBtn, s(9))
+local sitClearBtn = mkBtn(sitPanel, {Text = "Clear", Size = UDim2.fromOffset(sitHalf, s(30)), Position = UDim2.fromOffset(SP + sitHalf + s(10), s(164)), TextSize = s(14), ZIndex = 3}, Color3.fromRGB(160, 80, 80), 0.2, WHITE)
+corner(sitClearBtn, s(9))
+new("TextLabel", {
+	Position = UDim2.fromOffset(SP, s(198)), Size = UDim2.fromOffset(LW - SP * 2, s(24)), BackgroundTransparency = 1,
+	Text = "Note: Sit Edit only works when you sit freely. On a seat or vehicle, the default sit is used instead.",
+	Font = Enum.Font.Gotham, TextSize = s(11), TextColor3 = C.textMuted, TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
+}, sitPanel)
+
+local function refreshSitPanel()
+	local se = scriptSettings.sitEmote
+	local has = type(se) == "table" and se.Id ~= nil
+	sitCurrent.Text = has and ("Current: " .. tostring(se.Name) .. "  (ID " .. tostring(se.Id) .. ")") or "Current: none selected"
+	local on = scriptSettings.sitEnabled and true or false
+	sitToggle.Text = on and "ON" or "OFF"
+	setBtn(sitToggle, on and C.accent2 or C.surface, 0, on and Color3.new(0, 0, 0) or C.textDim)
+	setBtn(sitTestBtn, C.surfaceHi, has and 0.15 or 0.55, has and C.text or C.textMuted)
+	setBtn(sitClearBtn, Color3.fromRGB(160, 80, 80), has and 0.2 or 0.6, has and WHITE or C.textMuted)
+end
+sitToggle.MouseButton1Click:Connect(function()
+	scriptSettings.sitEnabled = not scriptSettings.sitEnabled
+	saveSettings()
+	refreshSitPanel()
+	refreshSit()
+end)
+sitTestBtn.MouseButton1Click:Connect(function()
+	local se = scriptSettings.sitEmote
+	if type(se) ~= "table" or not se.Id then toast("Pick a sit emote first", "bad"); return end
+	if onSitPreview then onSitPreview(se) end -- show it in the preview
+	playEmoteById(se.Id, se.Name)
+end)
+sitClearBtn.MouseButton1Click:Connect(function()
+	if type(scriptSettings.sitEmote) ~= "table" then return end
+	scriptSettings.sitEmote = nil
+	saveSettings()
+	refreshSitPanel()
+	refreshSit()
+	if onSitHeightChanged then onSitHeightChanged() end
+	toast("Sit emote cleared")
+end)
+refreshSitPanel()
+
+local function mkToggle(labelText, y, key, onChange)
+	addSettingLabel(labelText, y)
+	local on = scriptSettings[key] and true or false
+	local b = mkBtn(setScroll, {Text = on and "ON" or "OFF", Size = UDim2.fromOffset(s(50), s(25)), Position = UDim2.fromOffset(0, y + s(30)), TextSize = s(14), ZIndex = 22}, on and C.accent2 or C.surface, 0, on and Color3.new(0, 0, 0) or C.textDim)
+	corner(b, s(6))
+	b.MouseButton1Click:Connect(function()
+		scriptSettings[key] = not scriptSettings[key]
+		local v = scriptSettings[key] and true or false
+		b.Text = v and "ON" or "OFF"
+		setBtn(b, v and C.accent2 or C.surface, 0, v and Color3.new(0, 0, 0) or C.textDim)
+		saveSettings()
+		if onChange then onChange(v) end
+	end)
+	return b
+end
+
+mkToggle("Loop Emote", s(10), "loopEmote", function(v)
+	local tr = emoteState.track
+	if tr then pcall(function() tr.Looped = v end) end
+end)
+mkToggle("Stop When Moving / Jumping", s(85), "stopOnMove")
+
+addSettingLabel("Emote Speed  (x0 = pause)", s(160))
+local SPEED_STEP = 0.05
+local function applySpeed(val)
+	scriptSettings.emoteSpeed = val
+	saveSettings()
+	local tr = emoteState.track
+	if tr then pcall(function() tr:AdjustSpeed(val) end) end
+	if onSpeedChanged then onSpeedChanged(val) end
+end
+local _, speedSet = createSlider(setScroll, "", 0, 3, math.clamp(scriptSettings.emoteSpeed, 0, 3), s(188), applySpeed, SPEED_STEP)
+local function nudgeSpeed(delta)
+	local v = math.floor((scriptSettings.emoteSpeed or 1) / SPEED_STEP + 0.5) * SPEED_STEP + delta
+	v = math.clamp(math.floor(v / SPEED_STEP + 0.5) * SPEED_STEP, 0, 3)
+	if v < SPEED_STEP / 2 then v = 0 end
+	speedSet(v)
+	applySpeed(v)
+end
+local speedMinus = mkBtn(setScroll, {Text = "−", Size = UDim2.fromOffset(s(40), s(26)), Position = UDim2.fromOffset(0, s(232)), TextSize = s(17), ZIndex = 22}, C.surfaceHi, 0.2, C.text)
+corner(speedMinus, s(6))
+local speedPlus = mkBtn(setScroll, {Text = "+", Size = UDim2.fromOffset(s(40), s(26)), Position = UDim2.fromOffset(s(46), s(232)), TextSize = s(17), ZIndex = 22}, C.surfaceHi, 0.2, C.text)
+corner(speedPlus, s(6))
+local speedReset = mkBtn(setScroll, {Text = "Reset x1", Size = UDim2.fromOffset(s(76), s(26)), Position = UDim2.fromOffset(s(92), s(232)), TextSize = s(13), ZIndex = 22}, C.surface, 0.2, C.textDim)
+corner(speedReset, s(6))
+speedMinus.MouseButton1Click:Connect(function() nudgeSpeed(-SPEED_STEP) end)
+speedPlus.MouseButton1Click:Connect(function() nudgeSpeed(SPEED_STEP) end)
+speedReset.MouseButton1Click:Connect(function() speedSet(1); applySpeed(1) end)
+
+local footer = new("Frame", {Position = UDim2.fromOffset(0, BODY_H - FOOT_H), Size = UDim2.fromOffset(LW, FOOT_H), BackgroundTransparency = 1}, left)
+local prevBtn = mkBtn(footer, {Text = "← Back", Size = UDim2.fromOffset(s(90), FOOT_H), TextSize = s(14)}, C.surfaceHi, 0.6, C.textMuted)
+corner(prevBtn, s(8))
+local nextBtn = mkBtn(footer, {Text = "Next →", Size = UDim2.fromOffset(s(90), FOOT_H), Position = UDim2.new(1, -s(90), 0, 0), TextSize = s(14)}, C.surfaceHi, 0.6, C.textMuted)
+corner(nextBtn, s(8))
+local pageLbl = new("TextLabel", {Position = UDim2.fromOffset(s(94), 0), Size = UDim2.new(1, -s(188), 1, 0), BackgroundTransparency = 1, Text = "Loading…", Font = Enum.Font.GothamSemibold, TextSize = s(14), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Center}, footer)
+
+local rightP = new("Frame", {Position = UDim2.fromOffset(PAD + LW + GAP, TOPH), Size = UDim2.fromOffset(RW, BODY_H), BackgroundColor3 = C.panel, BackgroundTransparency = 0.5, BorderSizePixel = 0}, mf)
+corner(rightP, s(14)); stroke(rightP, C.stroke, 1, 0.6)
+local IP = s(10)
+local innerW = RW - IP * 2
+local VPH = s(190)
+
+local masterViewport = new("ViewportFrame", {
+	Position = UDim2.fromOffset(IP, IP), Size = UDim2.fromOffset(innerW, VPH), BackgroundColor3 = C.overlay, BackgroundTransparency = 0.15, BorderSizePixel = 0,
+	Ambient = Color3.fromRGB(160, 160, 165), LightColor = WHITE, LightDirection = Vector3.new(-1, -1.5, -1), ClipsDescendants = true,
+}, rightP)
+corner(masterViewport, s(12)); stroke(masterViewport, C.stroke, 1, 0.5)
+local hintLabel = new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "Select an emote\nto preview it here", Font = Enum.Font.GothamSemibold, TextSize = s(15), TextColor3 = C.textMuted, ZIndex = 3}, masterViewport)
+local previewShimmer = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.surfaceHi, BackgroundTransparency = 0.5, BorderSizePixel = 0, Visible = false, ZIndex = 5}, masterViewport)
+corner(previewShimmer, s(12)); applyShimmer(previewShimmer, C.overlay, C.surface)
+local masterBadge = mkBadge(masterViewport, {Position = UDim2.fromOffset(s(10), s(10)), ZIndex = 6, Visible = false})
+local statusChip = new("TextLabel", {
+	Position = UDim2.fromOffset(s(10), VPH - s(34)), Size = UDim2.fromOffset(0, s(24)), AutomaticSize = Enum.AutomaticSize.X,
+	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.3, BorderSizePixel = 0, Text = "NO EMOTE", Font = Enum.Font.GothamBold, TextSize = s(13), TextColor3 = C.textMuted, ZIndex = 6,
+}, masterViewport)
+round(statusChip); pad(statusChip, s(12), s(12))
+
+local yInfo = IP + VPH + s(6)
+local nameLabel = new("TextLabel", {Position = UDim2.fromOffset(IP, yInfo), Size = UDim2.fromOffset(innerW - s(42), s(22)), BackgroundTransparency = 1, Text = "No emote selected", Font = Enum.Font.GothamBold, TextSize = s(17), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, rightP)
+local creatorLabel = new("TextLabel", {Position = UDim2.fromOffset(IP, yInfo + s(24)), Size = UDim2.fromOffset(innerW - s(42), s(17)), BackgroundTransparency = 1, Text = "Pick one from the list", Font = Enum.Font.Gotham, TextSize = s(13), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, rightP)
+local starBtn = mkBtn(rightP, {Text = "☆", Size = UDim2.fromOffset(s(38), s(38)), Position = UDim2.fromOffset(IP + innerW - s(38), yInfo), TextSize = s(22), Visible = false}, C.surface, 0.2, C.textDim)
+corner(starBtn, s(9))
+
+local ySlots = yInfo + s(44) + s(4)
+local nowPlaying = new("TextLabel", {
+	Position = UDim2.fromOffset(IP, ySlots), Size = UDim2.fromOffset(innerW, s(24)), BackgroundTransparency = 1, Text = "Not playing",
+	Font = Enum.Font.GothamSemibold, TextSize = s(14), TextColor3 = C.textMuted, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+}, rightP)
+
+local yAct = ySlots + s(24) + s(8)
+local halfW = math.floor((innerW - s(10)) / 2)
+local playBtn = mkBtn(rightP, {Text = "▶ Play Emote", Size = UDim2.fromOffset(halfW, s(36)), Position = UDim2.fromOffset(IP, yAct), TextSize = s(14)}, C.surfaceHi, 0.55, C.textMuted)
+corner(playBtn, s(9))
+local stopBtn = mkBtn(rightP, {Text = "■ Stop", Size = UDim2.fromOffset(halfW, s(36)), Position = UDim2.fromOffset(IP + halfW + s(10), yAct), TextSize = s(14)}, Color3.fromRGB(160, 80, 80), 0.6, C.textMuted)
+corner(stopBtn, s(9))
+local sitSetBtn = mkBtn(rightP, {Text = "Set as Sit Emote", Size = UDim2.fromOffset(innerW, s(32)), Position = UDim2.fromOffset(IP, yAct + s(36) + s(8)), TextSize = s(14)}, C.surface, 0.25, C.text)
+corner(sitSetBtn, s(9))
+
+
+local toastLbl = new("TextLabel", {
+	AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -s(18)), Size = UDim2.fromOffset(0, s(34)), AutomaticSize = Enum.AutomaticSize.X,
+	BackgroundColor3 = C.panel, BackgroundTransparency = 1, BorderSizePixel = 0, Text = "", Font = Enum.Font.GothamSemibold, TextSize = s(15),
+	TextColor3 = C.text, TextTransparency = 1, Visible = false, ZIndex = 100,
+}, mf)
+round(toastLbl); pad(toastLbl, s(18), s(18))
+local toastStroke = stroke(toastLbl, C.accent2, 1, 1)
+
+local pill = mkBtn(g, {Text = "EMO", Size = UDim2.fromOffset(s(58), s(58)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -s(50), 0, s(150)), TextSize = s(17), Font = Enum.Font.GothamBlack, Visible = false, Active = true}, C.surfaceHi, 0.1, C.text)
+round(pill); stroke(pill, C.accent2, 1, 0.5)
+
+local currentTab = "Discover"
+local searchResults, savedTabList = {}, {}
+local catalogCursor
+local currentPageIndex = 1
+local activeSpec
+local activeBundle
+local searchGen, masterGen, inspectGen = 0, 0, 0
+local masterTrack, masterRig, masterAnimator
+local cards, skeletons = {}, {}
+local chipButtons, tagPills = {}, {}
+local pagingBusy, wearBusy = false, false
+
+local inspectBundle, playMaster, runSearch, refreshTags, drawGridPage, refreshSavedView
+
+local toastGen = 0
+toast = function(text, kind)
+	toastGen = toastGen + 1
+	local myGen = toastGen
+	local col = (kind == "bad" and C.red) or (kind == "ok" and C.accent2) or C.accent2
+	toastLbl.Text = text
+	toastStroke.Color = col
+	toastLbl.Visible = true
+	toastLbl.Position = UDim2.new(0.5, 0, 1, -s(2))
+	toastLbl.BackgroundTransparency, toastLbl.TextTransparency, toastStroke.Transparency = 1, 1, 1
+	tw(toastLbl, 0.28, {Position = UDim2.new(0.5, 0, 1, -s(18)), BackgroundTransparency = 0.15, TextTransparency = 0}, Enum.EasingStyle.Back)
+	tw(toastStroke, 0.28, {Transparency = 0.3})
+	task.delay(2.4, function()
+		if myGen ~= toastGen then return end
+		tw(toastLbl, 0.3, {BackgroundTransparency = 1, TextTransparency = 1})
+		tw(toastStroke, 0.3, {Transparency = 1})
+		task.delay(0.32, function()
+			if myGen == toastGen then toastLbl.Visible = false end
+		end)
+	end)
+end
+
+local spinning = {}
+local spinAngle = 0
+local spinConn
+spinConn = rs.RenderStepped:Connect(function(dt)
+	if not g.Parent then spinConn:Disconnect(); return end
+	spinAngle = (spinAngle + math.rad(28) * dt) % (math.pi * 2)
+	local cf = CFrame.Angles(0, spinAngle, 0)
+	for model in pairs(spinning) do
+		if model.Parent then model:PivotTo(cf) else spinning[model] = nil end
+	end
+end)
+track(spinConn)
+
+local rigTemplate, rigTemplateChar, rigTemplateAt
+local function getRigTemplate(char)
+	if rigTemplate and rigTemplateChar == char and os.clock() - rigTemplateAt < 30 then return rigTemplate end
+	if rigTemplate then pcall(function() rigTemplate:Destroy() end); rigTemplate = nil end
+	local wasArch = char.Archivable
+	char.Archivable = true
+	local c = char:Clone()
+	char.Archivable = wasArch
+	if not c then return nil end
+	for _, d in ipairs(c:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") or d:IsA("Tool") or d:IsA("Sound") then d:Destroy() end
+	end
+	rigTemplate, rigTemplateChar, rigTemplateAt = c, char, os.clock()
+	return c
+end
+
+-- light = true drops accessories: much cheaper to render in the small cards.
+local function buildRig(vpFrame, light)
+	local wm = vpFrame:FindFirstChildOfClass("WorldModel")
+	if wm then wm:ClearAllChildren() else wm = new("WorldModel", {}, vpFrame) end
+	local char = lp.Character or lp.CharacterAdded:Wait()
+	local tmpl = getRigTemplate(char)
+	if not tmpl then return nil end
+	local clone = tmpl:Clone()
+	if light then
+		for _, d in ipairs(clone:GetChildren()) do
+			if d:IsA("Accessory") then d:Destroy() end
+		end
+	end
+	local root = clone:FindFirstChild("HumanoidRootPart")
+	local human = clone:FindFirstChildOfClass("Humanoid")
+	if not root or not human then clone:Destroy(); return nil end
+	root.Anchored = true
+	pcall(function()
+		human.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		human.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+	end)
+	local animator = human:FindFirstChildOfClass("Animator") or new("Animator", {}, human)
+	clone.Parent = wm
+	clone:PivotTo(CFrame.new(0, 0, 0))
+	local cam = vpFrame.CurrentCamera
+	if not cam then
+		cam = new("Camera", {}, vpFrame)
+		vpFrame.CurrentCamera = cam
+	end
+	cam.FieldOfView = 50
+	cam.CFrame = CFrame.lookAt(Vector3.new(0, 0.6, 8), Vector3.new(0, -0.2, 0))
+	spinning[clone] = true
+	return clone, animator
+end
+
+local function tryPlayTrack(animator, animation, looped)
+	local ok, pt = pcall(function()
+		local tr = animator:LoadAnimation(animation)
+		tr.Looped = looped
+		tr:Play()
+		return tr
+	end)
+	if not ok or not pt then return false, nil end
+	local t0 = os.clock()
+	task.wait(0.15)
+	while pt.IsPlaying and pt.Length <= 0 and os.clock() - t0 < 1.5 do task.wait(0.05) end
+	if not pt.IsPlaying or pt.Length <= 0 then
+		pcall(function() pt:Stop() end)
+		return false, nil
+	end
+	return true, pt
+end
+
+local function setPreviewState(state, n)
+	if state == "empty" then
+		statusChip.Text, statusChip.TextColor3 = "NO EMOTE", C.textMuted
+		previewShimmer.Visible = false
+		hintLabel.Visible = true
+	elseif state == "loading" then
+		statusChip.Text, statusChip.TextColor3 = "LOADING", C.textDim
+		previewShimmer.Visible = true
+	elseif state == "retry" then
+		statusChip.Text, statusChip.TextColor3 = "RETRY " .. tostring(n or 1), C.orange
+		previewShimmer.Visible = true
+	elseif state == "playing" then
+		statusChip.Text, statusChip.TextColor3 = "•  PREVIEW", C.accent2
+		previewShimmer.Visible = false
+	else
+		statusChip.Text, statusChip.TextColor3 = "FAILED", C.red
+		previewShimmer.Visible = false
+	end
+end
+
+local function setActionsEnabled(on)
+	setBtn(playBtn, C.surfaceHi, on and 0.15 or 0.55, on and C.text or C.textMuted)
+end
+
+local function refreshActiveInfo()
+	if not activeBundle then
+		nameLabel.Text = "No emote selected"
+		creatorLabel.Text = "Pick one from the list"
+		masterBadge.Visible = false
+		starBtn.Visible = false
+		return
+	end
+	if activeBundle.IsPreset then
+		nameLabel.Text = activeBundle.Name
+		creatorLabel.Text = "Preset  ·  " .. tostring(activeBundle.Count or 0) .. ((activeBundle.Count or 0) == 1 and " slot" or " slots")
+		masterBadge.Visible = false
+		starBtn.Visible = false
+		return
+	end
+	local key = tostring(activeBundle.Id)
+	local meta = metaCache[key]
+	nameLabel.Text = activeBundle.Name
+	local parts = {}
+	if meta and meta.creator then parts[#parts + 1] = "by " .. meta.creator end
+	parts[#parts + 1] = "ID " .. key
+	creatorLabel.Text = table.concat(parts, "  ·  ")
+	masterBadge.Visible = true
+	applyBadge(masterBadge, meta)
+	starBtn.Visible = true
+	local saved = savedBookmarks[key] ~= nil
+	starBtn.Text = saved and "★" or "☆"
+	starBtn.TextColor3 = saved and C.gold or C.textDim
+end
+
+onMetaChanged = function(key)
+	local refs = badgeRefs[key]
+	if refs then
+		for i = #refs, 1, -1 do
+			local lbl = refs[i]
+			if lbl.Parent then applyBadge(lbl, metaCache[key]) else table.remove(refs, i) end
+		end
+	end
+	if activeBundle and tostring(activeBundle.Id) == key then refreshActiveInfo() end
+	local bm = savedBookmarks[key]
+	local mt = metaCache[key]
+	if bm and mt then
+		bm.Kind, bm.Amount, bm.Creator = mt.kind, mt.amount, mt.creator
+		queueSave(SAVED_BUNDLES_FILE, savedBookmarks)
+	end
+	if mt then
+		local touched = false
+		for _, h in ipairs(historyList) do
+			if tostring(h.Id) == key then
+				h.Kind, h.Amount, h.Creator = mt.kind, mt.amount, mt.creator
+				touched = true
+			end
+		end
+		if touched then queueSave(HISTORY_FILE, historyList) end
+	end
+end
+
+local function updateSelection()
+	for _, c in ipairs(cards) do
+		if c.box.Parent then c.restore() end
+	end
+end
+
+onSpeedChanged = function(val)
+	if masterTrack then pcall(function() masterTrack:AdjustSpeed(val) end) end
+end
+
+-- The preview rig gets the sit height only while it shows the emote that is set as the sit emote.
+onSitHeightChanged = function() end -- the height only affects the real character
+onSitPreview = function(se)
+	if inspectBundle then inspectBundle({Id = se.Id, Name = se.Name}) end
+end
+
+onEmoteChanged = function()
+	local playing = emoteState.track ~= nil and emoteState.id ~= nil
+	if playing then
+		nowPlaying.Text = "▶ Playing: " .. tostring(emoteState.name)
+		nowPlaying.TextColor3 = C.accent2
+	else
+		nowPlaying.Text = "Not playing"
+		nowPlaying.TextColor3 = C.textMuted
+	end
+	setBtn(stopBtn, Color3.fromRGB(160, 80, 80), playing and 0.1 or 0.6, playing and WHITE or C.textMuted)
+	for _, c in ipairs(cards) do
+		if c.box.Parent and c.refreshPlay then c.refreshPlay() end
+	end
+end
+
+playMaster = function()
+	if not activeBundle then return end
+	masterGen = masterGen + 1
+	local myGen = masterGen
+	local id, name = activeBundle.Id, activeBundle.Name
+	if masterTrack then pcall(function() masterTrack:Stop(0.1) end); masterTrack = nil end
+	setPreviewState("loading")
+	task.spawn(function()
+		if not masterAnimator or not masterRig or not masterRig.Parent then
+			masterRig, masterAnimator = buildRig(masterViewport)
+		end
+		onSitHeightChanged()
+		if myGen ~= masterGen then return end
+		if not masterAnimator then setPreviewState("failed"); return end
+		for attempt = 1, 3 do
+			local list
+			list = resolveTracks({Id = id, Name = name}, attempt)
+			for _, anim in ipairs(list) do
+				local ok, played = tryPlayTrack(masterAnimator, anim, true)
+				if myGen ~= masterGen then
+					if played then pcall(function() played:Stop(0) end) end
+					return
+				end
+				if ok then
+					masterTrack = played
+					pcall(function() played:AdjustSpeed(scriptSettings.emoteSpeed or 1) end)
+					setPreviewState("playing")
+					return
+				end
+			end
+			setPreviewState("retry", attempt)
+			clearAssetCache(id)
+			task.wait(0.5 + attempt * 0.3)
+			if myGen ~= masterGen then return end
+		end
+		setPreviewState("failed")
+	end)
+end
+
+inspectBundle = function(entry)
+	activeBundle = {Id = entry.Id, Name = entry.Name or "Unknown"}
+	inspectGen = inspectGen + 1
+	if masterTrack then pcall(function() masterTrack:Stop(0.1) end); masterTrack = nil end
+	hintLabel.Visible = false
+	seedMeta(entry)
+	ensureMeta(entry.Id, true)
+	refreshActiveInfo()
+	setActionsEnabled(true)
+	updateSelection()
+	masterRig, masterAnimator = nil, nil
+	playMaster()
+end
+
+sitSetBtn.MouseButton1Click:Connect(function()
+	if not activeBundle then toast("Pick an emote first", "bad"); return end
+	scriptSettings.sitEmote = {Id = activeBundle.Id, Name = activeBundle.Name}
+	scriptSettings.sitEnabled = true
+	saveSettings()
+	refreshSitPanel()
+	refreshSit()
+	onSitHeightChanged()
+	toast("Sit emote: " .. tostring(activeBundle.Name), "ok")
+end)
+
+playBtn.MouseButton1Click:Connect(function()
+	if not activeBundle or wearBusy then return end
+	wearBusy = true
+	playBtn.Text = "Loading…"
+	playEmoteById(activeBundle.Id, activeBundle.Name, function()
+		playBtn.Text = "▶ Play Emote"
+		wearBusy = false
+	end)
+end)
+
+stopBtn.MouseButton1Click:Connect(function()
+	if emoteState.track then
+		stopEmote(0.2)
+	else
+		toast("Nothing is playing")
+	end
+end)
+
+local function toggleBookmark(id, name)
+	local key = tostring(id)
+	local nowSaved
+	if savedBookmarks[key] then
+		savedBookmarks[key] = nil
+		nowSaved = false
+	else
+		local mt = metaCache[key] or {}
+		savedBookmarks[key] = {Id = id, Name = name, Fav = false, Time = tick(), Kind = mt.kind, Amount = mt.amount, Creator = mt.creator}
+		nowSaved = true
+		ensureMeta(id, true)
+	end
+	saveJSON(SAVED_BUNDLES_FILE, savedBookmarks)
+	for _, c in ipairs(cards) do
+		if c.key == key then c.refreshSave() end
+	end
+	if activeBundle and tostring(activeBundle.Id) == key then refreshActiveInfo() end
+	if currentTab == "Saved" and not nowSaved and refreshSavedView then refreshSavedView() end
+	toast(nowSaved and "Saved to your list" or "Removed from saved", nowSaved and "ok" or nil)
+	return nowSaved
+end
+
+starBtn.MouseButton1Click:Connect(function()
+	if activeBundle then toggleBookmark(activeBundle.Id, activeBundle.Name) end
+end)
+
+local function clearSkeletons()
+	for _, f in ipairs(skeletons) do stopShimmer(f); f:Destroy() end
+	table.clear(skeletons)
+end
+
+local function clearGrid()
+	for _, c in ipairs(cards) do
+		if c.skeleton then stopShimmer(c.skeleton) end
+		c.box:Destroy()
+	end
+	table.clear(cards)
+end
+
+local function showSkeletons()
+	clearGrid()
+	clearSkeletons()
+	gridMsg.Visible = false
+	for i = 1, PER_PAGE do
+		local f = new("Frame", {BackgroundColor3 = C.surface, BackgroundTransparency = 0.35, BorderSizePixel = 0, Size = UDim2.fromOffset(CW, CH), LayoutOrder = i}, gridHolder)
+		corner(f, s(12))
+		applyShimmer(f, C.panel, C.surfaceHi)
+		skeletons[#skeletons + 1] = f
+	end
+end
+
+local function showGridMessage(msg)
+	clearGrid()
+	clearSkeletons()
+	gridMsg.Text = msg
+	gridMsg.Visible = true
+end
+
+local function updatePager(total)
+	local pages = math.max(1, math.ceil(total / PER_PAGE))
+	local more = (currentTab == "Discover" and catalogCursor ~= nil and not catalogCursor.IsFinished) and true or false
+	pageLbl.Text = "Page " .. currentPageIndex .. " / " .. pages .. (more and "+" or "") .. "  ·  " .. total .. (more and "+" or "") .. " results"
+	local canPrev = currentPageIndex > 1
+	local canNext = currentPageIndex < pages or more
+	setBtn(prevBtn, C.surfaceHi, canPrev and 0.3 or 0.7, canPrev and C.text or C.textMuted)
+	setBtn(nextBtn, C.surfaceHi, canNext and 0.3 or 0.7, canNext and C.text or C.textMuted)
+end
+
+local prefetchGen = 0
+local cardOrder = 0
+local function buildCard(entry, idx)
+	local id = entry.Id
+	local key = tostring(id)
+	seedMeta(entry)
+	ensureMeta(id, false)
+
+	cardOrder += 1
+
+	local box = new("ViewportFrame", {
+		Name = "Card", BackgroundColor3 = C.panel, BackgroundTransparency = 0.25, BorderSizePixel = 0, ClipsDescendants = true,
+		Size = UDim2.fromOffset(CW, CH),
+		LayoutOrder = cardOrder,
+		Ambient = Color3.fromRGB(160, 160, 165), LightColor = WHITE, LightDirection = Vector3.new(-1, -1.5, -1),
+	}, gridHolder)
+	corner(box, s(12))
+	local boxStroke = stroke(box, C.stroke, 1, 0.5)
+
+	local boxScale = new("UIScale", {Scale = 0.86}, box)
+	tw(boxScale, 0.3 + idx * 0.05, {Scale = 1}, Enum.EasingStyle.Back)
+
+	local skeleton = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.surface, BackgroundTransparency = 0.15, BorderSizePixel = 0, ZIndex = 2}, box)
+	corner(skeleton, s(12)); applyShimmer(skeleton, C.panel, C.surfaceHi)
+
+	local cpad = s(6)
+	new("TextLabel", {
+		Position = UDim2.fromOffset(cpad + s(2), CH - AH - cpad - s(22)), Size = UDim2.fromOffset(CW - cpad * 2 - s(4), s(20)), BackgroundTransparency = 1,
+		Text = entry.Name or "Unknown", Font = Enum.Font.GothamBold, TextSize = s(15), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 4,
+	}, box)
+
+	local badge = mkBadge(box, {Position = UDim2.fromOffset(cpad, cpad), ZIndex = 5})
+	bindBadge(badge, id)
+
+	local hit = new("TextButton", {Size = UDim2.new(1, 0, 1, -(AH + s(12))), BackgroundTransparency = 1, Text = "", ZIndex = 5}, box)
+
+	local cardActions = new("Frame", {Position = UDim2.fromOffset(cpad, CH - AH - cpad), Size = UDim2.fromOffset(CW - cpad * 2, AH), BackgroundTransparency = 1, ZIndex = 6}, box)
+	local saveBtn = mkBtn(cardActions, {Text = "+ Save", Size = UDim2.new(0.5, -s(3), 1, 0), TextSize = s(12), ZIndex = 6}, C.surfaceHi, 0.25, C.textDim)
+	corner(saveBtn, s(6))
+	local wearBtn = mkBtn(cardActions, {Text = "▶ Play", Size = UDim2.new(0.5, -s(3), 1, 0), Position = UDim2.new(0.5, s(3), 0, 0), TextSize = s(12), ZIndex = 6}, C.surfaceHi, 0.15, C.text)
+	corner(wearBtn, s(6))
+
+	local function refreshSave()
+		local saved = savedBookmarks[key] ~= nil
+		saveBtn.Text = saved and "✓ Saved" or "+ Save"
+		saveBtn.TextColor3 = saved and C.gold or C.textDim
+	end
+	refreshSave()
+
+	if currentTab == "Saved" then
+		local favBtn = mkBtn(box, {Text = (entry.Fav and "★" or "☆"), Size = UDim2.fromOffset(s(28), s(28)), Position = UDim2.new(1, -s(32), 0, s(4)), TextSize = s(18), ZIndex = 7}, C.overlay, 0.4, entry.Fav and C.gold or C.textDim)
+		round(favBtn)
+		favBtn.MouseButton1Click:Connect(function()
+			local bm = savedBookmarks[key]
+			if bm then
+				bm.Fav = not bm.Fav
+				saveJSON(SAVED_BUNDLES_FILE, savedBookmarks)
+				favBtn.Text = bm.Fav and "★" or "☆"
+				favBtn.TextColor3 = bm.Fav and C.gold or C.textDim
+			end
+		end)
+	end
+
+	local function refreshPlay()
+		local playingThis = emoteState.track ~= nil and emoteState.id ~= nil and tostring(emoteState.id) == key
+		wearBtn.Text = playingThis and "■ Stop" or "▶ Play"
+	end
+	local record = {key = key, box = box, skeleton = skeleton, refreshSave = refreshSave, refreshPlay = refreshPlay}
+	refreshPlay()
+	record.restore = function()
+		local selected = activeBundle ~= nil and tostring(activeBundle.Id) == key
+		boxStroke.Color = selected and C.accent2 or C.stroke
+		boxStroke.Thickness = selected and 2 or 1
+		boxStroke.Transparency = selected and 0 or 0.5
+	end
+	cards[#cards + 1] = record
+	record.restore()
+
+	hit.MouseEnter:Connect(function()
+		tw(box, 0.12, {BackgroundColor3 = C.surface})
+		boxStroke.Color = C.accent2
+		boxStroke.Transparency = 0
+	end)
+	hit.MouseLeave:Connect(function()
+		tw(box, 0.15, {BackgroundColor3 = C.panel})
+		record.restore()
+	end)
+	hit.MouseButton1Click:Connect(function() inspectBundle(entry) end)
+
+	saveBtn.MouseButton1Click:Connect(function() toggleBookmark(id, entry.Name) end)
+	wearBtn.MouseButton1Click:Connect(function()
+		if emoteState.track ~= nil and emoteState.id ~= nil and tostring(emoteState.id) == key then
+			stopEmote(0.2)
+			return
+		end
+		wearBtn.Text = "…"
+		playEmoteById(id, entry.Name, function()
+			if wearBtn.Parent then refreshPlay() end
+		end)
+	end)
+
+	task.spawn(function()
+		task.wait(0.2 * idx)
+		if not box.Parent then return end
+		local function dropSkeleton()
+			if skeleton.Parent then
+				tw(skeleton, 0.25, {BackgroundTransparency = 1})
+				task.delay(0.3, function()
+					stopShimmer(skeleton)
+					skeleton:Destroy()
+				end)
+			end
+		end
+		local rig, animator = buildRig(box)
+		if not rig or not box.Parent then dropSkeleton(); return end
+		local current
+		for attempt = 1, 8 do
+			if not box.Parent then break end
+			local cachedList, hasReal = getCachedTracks({Id = id, Name = entry.Name})
+			if not hasReal then queueFetch(id) end
+			for _, anim in ipairs(hasReal and cachedList or {}) do
+				local ok, played = tryPlayTrack(animator, anim, true)
+				if ok then
+					current = played
+					pcall(function() played:AdjustSpeed(scriptSettings.emoteSpeed or 1) end)
+					break
+				end
+			end
+			if current then break end
+			task.wait(0.8)
+		end
+		dropSkeleton()
+		while box.Parent do task.wait(1) end
+		if current then pcall(function() current:Stop(0) end) end
+	end)
+end
+
+drawGridPage = function(dataList)
+	clearGrid()
+	clearSkeletons()
+	gridMsg.Visible = false
+
+	if not dataList or #dataList == 0 then
+		showGridMessage(currentTab == "Saved" and "No saved emotes match" or (currentTab == "Recent" and "No recently played emotes yet" or "No results"))
+		updatePager(0)
+		return
+	end
+
+	local start = (currentPageIndex - 1) * PER_PAGE + 1
+	local ending = math.min(currentPageIndex * PER_PAGE, #dataList)
+	if start > #dataList then
+		currentPageIndex = 1
+		start = 1
+		ending = math.min(PER_PAGE, #dataList)
+	end
+	local idx = 1
+	for i = start, ending do
+		local entry = dataList[i]
+		if not entry then break end
+		buildCard(entry, idx)
+		idx += 1
+	end
+	updatePager(#dataList)
+end
+
+refreshTags = function(q, spec)
+	for _, p in ipairs(tagPills) do p:Destroy() end
+	table.clear(tagPills)
+
+	local issueSet = {}
+	for _, issue in ipairs(spec.issues or {}) do issueSet[issue] = true end
+
+	local any = false
+	for _, tg in ipairs(q.tags) do
+		any = true
+		local txt = tg.key .. ":" .. tg.val
+		local bad = issueSet[txt] == true
+		local pillBtn = mkBtn(tagsRow, {
+			Text = txt, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, TAG_H),
+			TextSize = s(14), LayoutOrder = #tagPills + 1,
+		}, bad and C.badBg or C.pillBg, 0.25, bad and C.badTx or C.pillTx)
+		corner(pillBtn, math.floor(TAG_H / 2))
+		pad(pillBtn, s(15), s(15))
+		table.insert(tagPills, pillBtn)
+
+		pillBtn.MouseButton1Click:Connect(function()
+			local newTags = {}
+			for _, t in ipairs(q.tags) do
+				if not (t.key == tg.key and t.val == tg.val) then newTags[#newTags + 1] = t end
+			end
+			local parts = {}
+			if q.keyword ~= "" then parts[#parts + 1] = q.keyword end
+			for _, t in ipairs(newTags) do
+				local v = t.val
+				if v:find("%s") then v = '"' .. v .. '"' end
+				parts[#parts + 1] = t.key .. ":" .. v
+			end
+			local newText = table.concat(parts, " ")
+			sb.Text = newText
+			if runSearch then runSearch(newText) end
+		end)
+	end
+	tagHint.Visible = not any
+
+	for tabName, set in pairs(chipButtons) do
+		for tag, b in pairs(set) do
+			local shown = (tabName == currentTab)
+			b.Visible = shown
+			if shown then
+				local active = false
+				for _, t in ipairs(q.tags) do
+					if (t.key .. ":" .. t.val) == tag then active = true; break end
+				end
+				if active then setBtn(b, C.surfaceHi, 0.1, C.text)
+				else setBtn(b, C.surface, 0.35, C.textDim) end
+			end
+		end
+	end
+end
+
+local CHIP_SETS = {
+	Discover = {
+		{label = "Free",     tag = "price:free"},
+		{label = "Newest",   tag = "sort:newest"},
+		{label = "Popular",  tag = "sort:mostfavorited"},
+		{label = "Cheapest", tag = "sort:pricelowtohigh"},
+		{label = "Featured", tag = "category:featured"},
+		{label = "Sale",     tag = "sale:on"},
+		{label = "Best sellers", tag = "sort:bestselling"},
+		{label = "Priciest", tag = "sort:pricehightolow"},
+		{label = "Under 100", tag = "price:0-100"},
+		{label = "Under 500", tag = "price:0-500"},
+		{label = "100–500", tag = "price:100-500"},
+		{label = "Premium", tag = "category:premium"},
+		{label = "Collectibles", tag = "category:collectibles"},
+		{label = "Community", tag = "category:community"},
+		{label = "Recommended", tag = "category:recommended"},
+		{label = "This week", tag = "period:week"},
+		{label = "This month", tag = "period:month"},
+	},
+	Saved = {
+		{label = "Favorites", tag = "is:favorite"},
+		{label = "Newest",    tag = "sort:newest"},
+		{label = "Oldest",    tag = "sort:oldest"},
+		{label = "A–Z",       tag = "sort:name"},
+		{label = "Free",      tag = "is:free"},
+		{label = "Cheapest",  tag = "sort:pricelowtohigh"},
+		{label = "Offsale",   tag = "is:offsale"},
+		{label = "Paid", tag = "is:paid"},
+		{label = "Priciest", tag = "sort:pricehightolow"},
+	},
+	Recent = {
+		{label = "Newest",   tag = "sort:newest"},
+		{label = "Oldest",   tag = "sort:oldest"},
+		{label = "A–Z",      tag = "sort:name"},
+		{label = "Free",     tag = "is:free"},
+		{label = "Paid",     tag = "is:paid"},
+		{label = "Cheapest", tag = "sort:pricelowtohigh"},
+		{label = "Priciest", tag = "sort:pricehightolow"},
+		{label = "Offsale", tag = "is:offsale"},
+	},
+}
+for tabName, set in pairs(CHIP_SETS) do
+	chipButtons[tabName] = {}
+	for i, c in ipairs(set) do
+		local b = mkBtn(chipsRow, {
+			Text = c.label, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, CHIP_H),
+			TextSize = s(13), LayoutOrder = i, Visible = (tabName == "Discover"),
+		}, C.surface, 0.35, C.textDim)
+		corner(b, math.floor(CHIP_H / 2))
+		pad(b, s(14), s(14))
+		chipButtons[tabName][c.tag] = b
+
+		b.MouseButton1Click:Connect(function()
+			local q = parseQuery(sb.Text)
+			local found = false
+			for j = #q.tags, 1, -1 do
+				local tg = q.tags[j]
+				if (tg.key .. ":" .. tg.val) == c.tag then table.remove(q.tags, j); found = true; break end
+			end
+			if not found then
+				local k, v = c.tag:match("^(%a+):(.+)$")
+				if k then
+					for j = #q.tags, 1, -1 do
+						if q.tags[j].key == k then table.remove(q.tags, j) end
+					end
+					q.tags[#q.tags + 1] = {key = k, val = v}
+				end
+			end
+			local newText = buildQuery(q)
+			sb.Text = newText
+			if runSearch then runSearch(newText) end
+		end)
+	end
+end
+
+local applySuggestionRef
+local TAG_VALUES = {
+	sort = {"relevance", "newest", "mostfavorited", "bestselling", "price_low_to_high", "price_high_to_low"},
+	price_min = {"50", "100", "500", "1000"},
+	price_max = {"100", "300", "500", "1000"},
+	price = {"free", "0-100", "100-500"},
+	creator = {"Roblox"},
+	sale = {"on", "all"},
+	category = {"featured", "collectibles", "community", "premium", "recommended"},
+	sales = {"collectibles", "premium", "all"},
+	period = {"day", "week", "month", "alltime"},
+	limit = {"10", "28", "30", "60", "120"},
+	is = {"favorite", "free", "paid", "offsale"},
+}
+local SORT_SAVED_VALUES = {"newest", "oldest", "name", "price_low_to_high", "price_high_to_low", "favorites"}
+local SORT_RECENT_VALUES = {"newest", "oldest", "name"}
+local KEYS_DISCOVER = {"sort", "price", "price_min", "price_max", "creator", "sale", "category", "sales", "period", "limit"}
+local KEYS_SAVED = {"sort", "price", "price_min", "price_max", "creator", "is"}
+local KEYS_PRESETS = {"sort"}
+local KEYS_RECENT = {"sort", "price", "price_min", "price_max", "creator", "is"}
+
+local suggestStrip = new("Frame", {
+	Name = "Suggest", Position = UDim2.fromOffset(PAD, TOPH - s(34)), Size = UDim2.fromOffset(LW, s(30)),
+	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.08, BorderSizePixel = 0, Visible = false, ZIndex = 60,
+}, mf)
+corner(suggestStrip, s(10)); stroke(suggestStrip, C.stroke, 1, 0.4)
+local suggestRow = new("ScrollingFrame", {
+	Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0,
+	CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.X,
+	ScrollingDirection = Enum.ScrollingDirection.X, ZIndex = 61,
+}, suggestStrip)
+new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, s(5)), SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = Enum.VerticalAlignment.Center}, suggestRow)
+pad(suggestRow, s(5), s(5), 0, 0)
+
+local currentSuggestions = {}
+
+local function getSuggestions()
+	local text = sb.Text
+	local token = text:match("(%S*)$") or ""
+	local before = text:sub(1, #text - #token)
+	local lower = token:lower()
+	local out = {}
+
+	local key, valPrefix = lower:match("^([%a_]+):(.*)$")
+	local origKey = key
+	if key then key = KEY_ALIASES[key] or key end
+	if key and VALID_KEYS[key] then
+		local vals
+		if key == "sort" then
+			vals = (currentTab == "Discover" and TAG_VALUES.sort) or (currentTab == "Saved" and SORT_SAVED_VALUES) or SORT_RECENT_VALUES
+		elseif key == "is" and currentTab == "Recent" then
+			vals = {"free", "paid", "offsale"}
+		else
+			vals = TAG_VALUES[key]
+		end
+		local normPrefix = ((valPrefix or ""):gsub("_", ""))
+		for _, v in ipairs(vals or {}) do
+			local normVal = (v:lower():gsub("_", ""))
+			if normVal:find(normPrefix, 1, true) == 1 and normVal ~= normPrefix then
+				out[#out + 1] = {label = origKey .. ":" .. v, apply = before .. origKey .. ":" .. v .. " ", run = true}
+			end
+		end
+		return out
+	end
+
+	local used = {}
+	for _, tg in ipairs(parseQuery(text).tags) do used[tg.key] = true end
+	local keys = (currentTab == "Discover" and KEYS_DISCOVER) or (currentTab == "Saved" and KEYS_SAVED) or KEYS_RECENT
+	for _, k in ipairs(keys) do
+		local ak = KEY_ALIASES[k] or k
+		if not used[ak] and (lower == "" or k:find(lower, 1, true) == 1) and (k .. ":") ~= lower then
+			out[#out + 1] = {label = k .. ":", apply = before .. k .. ":", run = false}
+		end
+	end
+
+	if #lower >= 2 then
+		local seen, count = {}, 0
+		local function consider(name)
+			if count >= 4 or type(name) ~= "string" then return end
+			local ln = name:lower()
+			if seen[ln] or ln == lower or not ln:find(lower, 1, true) then return end
+			seen[ln] = true
+			count += 1
+			out[#out + 1] = {label = name, apply = before .. name .. " ", run = true}
+		end
+		for _, v in ipairs(historyList) do consider(v.Name) end
+		for _, v in pairs(savedBookmarks) do if type(v) == "table" then consider(v.Name) end end
+		for _, v in ipairs(searchResults) do consider(v.Name) end
+	end
+
+	while #out > 8 do table.remove(out) end
+	return out
+end
+
+local function refreshSuggestions()
+	for _, c in ipairs(suggestRow:GetChildren()) do
+		if c:IsA("GuiObject") then c:Destroy() end
+	end
+	if sb.Text == "" then suggestStrip.Visible = false; return end
+	currentSuggestions = getSuggestions()
+	if #currentSuggestions == 0 then suggestStrip.Visible = false; return end
+	new("TextLabel", {
+		Text = "Tab ⇥", LayoutOrder = 0, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, s(22)),
+		BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = s(12), TextColor3 = C.textMuted, ZIndex = 62,
+	}, suggestRow)
+	for i, sg in ipairs(currentSuggestions) do
+		local b = mkBtn(suggestRow, {
+			Text = sg.label, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, s(22)),
+			TextSize = s(13), LayoutOrder = i, ZIndex = 62,
+		}, i == 1 and C.surfaceHi or C.surface, i == 1 and 0 or 0.2, i == 1 and C.text or C.textDim)
+		corner(b, s(11)); pad(b, s(10), s(10))
+		b.MouseButton1Down:Connect(function() applySuggestionRef(sg) end)
+	end
+	suggestStrip.Visible = true
+end
+
+applySuggestionRef = function(sg)
+	sb.Text = sg.apply
+	if sg.run and runSearch then runSearch(sg.apply) end
+	refreshSuggestions()
+	task.delay(0.05, function()
+		pcall(function()
+			sb:CaptureFocus()
+			sb.CursorPosition = #sb.Text + 1
+		end)
+	end)
+end
+
+sb:GetPropertyChangedSignal("Text"):Connect(refreshSuggestions)
+
+track(uis.InputBegan:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.Tab and suggestStrip.Visible and currentSuggestions[1] then
+		applySuggestionRef(currentSuggestions[1])
+	end
+end))
+
+
+refreshSavedView = function()
+	if currentTab ~= "Saved" then return end
+	if runSearch then runSearch(sb.Text) end
+end
+
+runSearch = function(text)
+	searchGen += 1
+	local myGen = searchGen
+
+	local q = parseQuery(text or "")
+	local spec = compileQuery(currentTab, q)
+	activeSpec = spec
+	currentPageIndex = 1
+
+	refreshTags(q, spec)
+
+	local isSit = (currentTab == "Sit")
+	gridHolder.Visible = not isSit
+	sitPanel.Visible = isSit
+	prevBtn.Visible = not isSit
+	nextBtn.Visible = not isSit
+	if isSit then
+		clearGrid()
+		clearSkeletons()
+		gridMsg.Visible = false
+		tagHint.Visible = false
+		pageLbl.Text = ""
+		refreshSitPanel()
+		return
+	end
+
+	if currentTab ~= "Discover" then
+		local function buildAndDraw()
+			savedTabList = (currentTab == "Saved") and buildSavedList(spec) or buildHistoryList(spec)
+			drawGridPage(savedTabList)
+		end
+		local needPrice = spec.min ~= nil or spec.max ~= nil or spec.is == "free" or spec.is == "paid" or spec.is == "offsale" or spec.sort == "low" or spec.sort == "high"
+		if needPrice then
+			local src = {}
+			if currentTab == "Saved" then
+				for _, v in pairs(savedBookmarks) do if type(v) == "table" and v.Id then src[#src + 1] = v end end
+			else
+				for _, v in ipairs(historyList) do src[#src + 1] = v end
+			end
+			task.spawn(function()
+				resolveUnknownPrices(src)
+				if myGen ~= searchGen then return end
+				buildAndDraw()
+			end)
+		else
+			buildAndDraw()
+		end
+		return
+	end
+
+	searchResults = {}
+	catalogCursor = nil
+	showSkeletons()
+	pageLbl.Text = "Searching…"
+
+	task.spawn(function()
+		local params = buildParams(spec)
+		local ok, pages = pcall(function() return aes:SearchCatalog(params) end)
+		if myGen ~= searchGen then return end
+		if not ok or not pages then
+			showGridMessage("Search failed — try again")
+			pageLbl.Text = "Error"
+			return
+		end
+		catalogCursor = pages
+		local filtered = {}
+		local fetched = 0
+		local wantPrice = spec.min ~= nil or spec.max ~= nil
+		while true do
+			local page = catalogCursor:GetCurrentPage()
+			fetched += 1
+			if wantPrice then resolveUnknownPrices(page) end
+			local sawOverMax = false
+			for _, entry in ipairs(page) do
+				if passesClientFilter(entry, spec) then
+					filtered[#filtered + 1] = entry
+				elseif wantPrice and spec.max == 0 and spec.sort == nil then
+					local mt = seedMeta(entry)
+					if mt and mt.kind == "paid" and (mt.amount or 0) > 0 then sawOverMax = true end
+				end
+			end
+			if myGen ~= searchGen then return end
+			if #filtered > 0 or not wantPrice or sawOverMax or fetched >= 6 or catalogCursor.IsFinished then break end
+			local okAdv = pcall(function() catalogCursor:AdvanceToNextPageAsync() end)
+			if not okAdv or myGen ~= searchGen then break end
+		end
+		if myGen ~= searchGen then return end
+		searchResults = filtered
+		if #filtered == 0 then
+			showGridMessage("No emotes matched your search")
+			updatePager(0)
+		else
+			drawGridPage(searchResults)
+		end
+	end)
+end
+
+local function setTab(tab)
+	if currentTab == tab then return end
+	currentTab = tab
+	if onSitHeightChanged then onSitHeightChanged() end
+	local order = {Discover = 0, Saved = 1, Recent = 2, Sit = 3}
+	local btns = {Discover = tabDiscover, Saved = tabSaved, Recent = tabRecent, Sit = tabSit}
+	for name, b in pairs(btns) do
+		setBtn(b, C.surface, 1, name == tab and C.text or C.textMuted)
+	end
+	tw(tabIndicator, 0.2, {Position = UDim2.new(order[tab] / 4, s(order[tab] == 0 and 2 or 1), 0, s(2))})
+	runSearch(sb.Text)
+	refreshSuggestions()
+end
+
+tabDiscover.MouseButton1Click:Connect(function() setTab("Discover") end)
+tabSaved.MouseButton1Click:Connect(function() setTab("Saved") end)
+tabRecent.MouseButton1Click:Connect(function() setTab("Recent") end)
+tabSit.MouseButton1Click:Connect(function() setTab("Sit") end)
+onHistoryChanged = function()
+	if currentTab == "Recent" and runSearch then runSearch(sb.Text) end
+end
+
+searchBtn.MouseButton1Click:Connect(function() runSearch(sb.Text) end)
+
+sb.FocusLost:Connect(function(enter)
+	if not enter then return end
+	if suggestStrip.Visible and currentSuggestions[1] then
+		local cur = (sb.Text:gsub("%s+$", ""))
+		local lastToken = cur:match("(%S*)$") or ""
+		if lastToken:find(":", 1, true) then
+			local sg = currentSuggestions[1]
+			local ap = (sg.apply:gsub("%s+$", ""))
+			if ap ~= cur and ap:sub(1, #cur) == cur then
+				sb.Text = sg.apply
+				if sg.run then runSearch(sg.apply) end
+				return
+			end
+		end
+	end
+	runSearch(sb.Text)
+end)
+
+sb:GetPropertyChangedSignal("Text"):Connect(function()
+	clearBtn.Visible = sb.Text ~= ""
+end)
+clearBtn.MouseButton1Click:Connect(function()
+	sb.Text = ""
+	runSearch("")
+end)
+
+prevBtn.MouseButton1Click:Connect(function()
+	if pagingBusy or currentPageIndex <= 1 then return end
+	currentPageIndex -= 1
+	drawGridPage(currentTab ~= "Discover" and savedTabList or searchResults)
+end)
+
+nextBtn.MouseButton1Click:Connect(function()
+	if pagingBusy then return end
+	local list = currentTab ~= "Discover" and savedTabList or searchResults
+	local pages = math.max(1, math.ceil(#list / PER_PAGE))
+	local more = currentTab == "Discover" and catalogCursor ~= nil and not catalogCursor.IsFinished
+	if currentPageIndex < pages then
+		currentPageIndex += 1
+		drawGridPage(list)
+	elseif more then
+		pagingBusy = true
+		pageLbl.Text = "Loading…"
+		task.spawn(function()
+			local ok = pcall(function() catalogCursor:AdvanceToNextPageAsync() end)
+			pagingBusy = false
+			if not ok then toast("Couldn't load more results", "bad"); return end
+			local spec = activeSpec or {}
+			local before = #searchResults
+			local tries = 0
+			while true do
+				local page = catalogCursor:GetCurrentPage()
+				if spec.min ~= nil or spec.max ~= nil then resolveUnknownPrices(page) end
+				for _, e in ipairs(page) do
+					if passesClientFilter(e, spec) then searchResults[#searchResults + 1] = e end
+				end
+				tries += 1
+				if #searchResults > before or catalogCursor.IsFinished or tries >= 5 then break end
+				if not pcall(function() catalogCursor:AdvanceToNextPageAsync() end) then break end
+			end
+			if #searchResults == before then
+				toast("No more matching results", "bad")
+				pageLbl.Text = "Page " .. currentPageIndex
+				drawGridPage(searchResults)
+				return
+			end
+			currentPageIndex += 1
+			drawGridPage(searchResults)
+		end)
+	end
+end)
+
+helpBtn.MouseButton1Click:Connect(function()
+	if logOpen then setLogOpen(false) end
+	helpOpen = not helpOpen
+    settingsPanel.Visible = false
+	helpPanel.Visible = true
+	if helpOpen then
+		tw(helpPanel, 0.2, {BackgroundTransparency = 0.15})
+		tw(helpText, 0.22, {TextTransparency = 0})
+		setBtn(helpBtn, C.surfaceHi, 0.1, C.text)
+        setBtn(settingsBtn, C.surface, 0.2, C.textDim)
+	else
+		tw(helpPanel, 0.18, {BackgroundTransparency = 1})
+		tw(helpText, 0.18, {TextTransparency = 1})
+		task.delay(0.2, function()
+			if not helpOpen then helpPanel.Visible = false end
+		end)
+		setBtn(helpBtn, C.surface, 0.25, C.textDim)
+	end
+end)
+pad(helpScroll, s(14), s(14), s(10), s(10))
+
+settingsBtn.MouseButton1Click:Connect(function()
+    if logOpen then setLogOpen(false) end
+    settingsOpen = not settingsOpen
+    helpPanel.Visible = false
+    settingsPanel.Visible = true
+    if settingsOpen then
+        tw(settingsPanel, 0.2, {BackgroundTransparency = 0.15})
+        setBtn(settingsBtn, C.surfaceHi, 0.1, C.text)
+        setBtn(helpBtn, C.surface, 0.25, C.textDim)
+        helpOpen = false
+    else
+        tw(settingsPanel, 0.18, {BackgroundTransparency = 1})
+        task.delay(0.2, function()
+            if not settingsOpen then settingsPanel.Visible = false end
+        end)
+        setBtn(settingsBtn, C.surface, 0.2, C.textDim)
+    end
+end)
+
+local introTargets = nil
+
+local function hideToPill()
+	introTargets = collectFade(mf)
+	for _, tg in ipairs(introTargets) do
+		local props
+		if tg.obj.BackgroundTransparency < 1 then props = {BackgroundTransparency = 1} end
+		if tg.txtT and tg.obj.TextTransparency < 1 then
+			props = props or {}
+			props.TextTransparency = 1
+		end
+		if props then tw(tg.obj, 0.2, props) end
+	end
+	task.delay(0.24, function()
+		mf.Visible = false
+		pill.Visible = true
+		pill.Size = UDim2.fromOffset(0, 0)
+		tw(pill, 0.22, {Size = UDim2.fromOffset(s(58), s(58))}, Enum.EasingStyle.Back)
+	end)
+end
+
+local function showFromPill()
+	pill.Visible = false
+	mf.Visible = true
+	local targets = introTargets or collectFade(mf)
+	for _, tg in ipairs(targets) do
+		if tg.obj.Parent then
+			local props
+			if tg.obj.BackgroundTransparency ~= tg.bgT then props = {BackgroundTransparency = tg.bgT} end
+			if tg.txtT and tg.obj.TextTransparency ~= tg.txtT then
+				props = props or {}
+				props.TextTransparency = tg.txtT
+			end
+			if props then tw(tg.obj, 0.28, props) end
+		end
+	end
+end
+
+local confirmOverlay = new("TextButton", {
+	Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.overlay, BackgroundTransparency = 0.35, BorderSizePixel = 0, Text = "",
+	AutoButtonColor = false, Visible = false, Active = true, ZIndex = 90,
+}, mf)
+local DW, DH = s(300), s(152)
+local dlg = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(DW, DH),
+	BackgroundColor3 = C.panel, BorderSizePixel = 0, Active = true, ZIndex = 91,
+}, confirmOverlay)
+corner(dlg, s(14)); stroke(dlg, C.stroke, 1, 0.2)
+local dlgScale = new("UIScale", {Scale = 1}, dlg)
+new("TextLabel", {
+	Position = UDim2.fromOffset(s(16), s(14)), Size = UDim2.fromOffset(DW - s(32), s(22)), BackgroundTransparency = 1,
+	Text = "Close Emote Studio?", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 92,
+}, dlg)
+new("TextLabel", {
+	Position = UDim2.fromOffset(s(16), s(42)), Size = UDim2.fromOffset(DW - s(32), s(50)), BackgroundTransparency = 1,
+	Text = "This will unload the script and stop any emote that is playing. To just hide the window, use  –  instead.",
+	Font = Enum.Font.Gotham, TextSize = s(14), TextColor3 = C.textDim, TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 92,
+}, dlg)
+local cBtnW = math.floor((DW - s(32) - s(10)) / 2)
+local cancelCloseBtn = mkBtn(dlg, {Text = "Cancel", Size = UDim2.fromOffset(cBtnW, s(36)), Position = UDim2.fromOffset(s(16), DH - s(16) - s(36)), TextSize = s(14), ZIndex = 92}, C.surfaceHi, 0.1, C.text)
+corner(cancelCloseBtn, s(9))
+local confirmCloseBtn = mkBtn(dlg, {Text = "Close", Size = UDim2.fromOffset(cBtnW, s(36)), Position = UDim2.fromOffset(s(16) + cBtnW + s(10), DH - s(16) - s(36)), TextSize = s(14), ZIndex = 92}, Color3.fromRGB(160, 84, 84), 0, WHITE)
+corner(confirmCloseBtn, s(9))
+local function hideConfirm() confirmOverlay.Visible = false end
+local function showConfirm()
+	confirmOverlay.BackgroundTransparency = 1
+	confirmOverlay.Visible = true
+	dlgScale.Scale = 0.9
+	tw(confirmOverlay, 0.15, {BackgroundTransparency = 0.35})
+	tw(dlgScale, 0.22, {Scale = 1}, Enum.EasingStyle.Back)
+end
+cancelCloseBtn.MouseButton1Click:Connect(hideConfirm)
+confirmOverlay.MouseButton1Click:Connect(hideConfirm)
+confirmCloseBtn.MouseButton1Click:Connect(function()
+	if type(env.EmoteStudioCleanup) == "function" then env.EmoteStudioCleanup() end
+end)
+closeBtn.MouseButton1Click:Connect(showConfirm)
+minBtn.MouseButton1Click:Connect(hideToPill)
+do -- the EMO icon can be dragged; a tap (no movement) still opens the window
+	local pDragging, pMoved, pStart, pCenter = false, false, nil, nil
+	local DRAG_THRESHOLD = 6
+	pill.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			pDragging, pMoved = true, false
+			pStart = input.Position
+			pCenter = pill.AbsolutePosition + pill.AbsoluteSize * pill.AnchorPoint
+		end
+	end)
+	track(uis.InputChanged:Connect(function(input)
+		if not pDragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = input.Position - pStart
+			delta = Vector2.new(delta.X, delta.Y)
+			if not pMoved and delta.Magnitude < DRAG_THRESHOLD then return end
+			pMoved = true
+			local half = pill.AbsoluteSize / 2
+			local bounds = g.AbsoluteSize
+			local c = pCenter + delta
+			c = Vector2.new(math.clamp(c.X, half.X, math.max(half.X, bounds.X - half.X)), math.clamp(c.Y, half.Y, math.max(half.Y, bounds.Y - half.Y)))
+			local origin = g.AbsolutePosition
+			pill.Position = UDim2.fromOffset(c.X - origin.X, c.Y - origin.Y)
+		end
+	end))
+	track(uis.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			pDragging = false
+		end
+	end))
+	pill.MouseButton1Click:Connect(function()
+		if pMoved then pMoved = false return end
+		showFromPill()
+	end)
+end
+
+local resizeHandle = new("TextButton", {
+	Name = "Resize", Text = "◢", Size = UDim2.fromOffset(s(24), s(24)), AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -s(2), 1, -s(2)),
+	BackgroundTransparency = 1, TextColor3 = C.textMuted, Font = Enum.Font.GothamBold, TextSize = s(15), AutoButtonColor = false, ZIndex = 80,
+}, mf)
+do
+	local rzDragging, rzStartPos, rzStartScale = false, nil, 1
+	local diagLen = math.sqrt(W * W + H * H) / 2
+	local diagDir = Vector2.new(W, H).Unit
+	local function isPress(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+	resizeHandle.InputBegan:Connect(function(input)
+		if isPress(input) then
+			rzDragging, rzStartPos, rzStartScale = true, input.Position, resizeScale.Scale
+		end
+	end)
+	track(uis.InputChanged:Connect(function(input)
+		if not rzDragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local d = input.Position - rzStartPos
+			resizeScale.Scale = math.clamp(rzStartScale + Vector2.new(d.X, d.Y):Dot(diagDir) / diagLen, 0.6, 1.6)
+		end
+	end))
+	track(uis.InputEnded:Connect(function(input)
+		if rzDragging and isPress(input) then
+			rzDragging = false
+			scriptSettings.guiScale = resizeScale.Scale
+			saveSettings()
+		end
+	end))
+end
+
+local dragging, dragStart, startPos
+top.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = mf.Position
+	end
+end)
+track(uis.InputChanged:Connect(function(input)
+	if not dragging then return end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		local delta = input.Position - dragStart
+		mf.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+end))
+track(uis.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end))
+
+-- ======================================================================
+-- Drag bar under the window  +  Emote Wheel icon (top of screen, horizontal drag)
+-- +  Emote Wheel editor (fills the native Roblox emote wheel, like the 7yd7 script)
+-- ======================================================================
+local okWheel, errWheel = pcall(function()
+	local guiS = game:GetService("GuiService")
+	local coreGui = game:GetService("CoreGui")
+	local function isPressX(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+	local function isMoveX(i) return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch end
+	local function alive() return g and g.Parent ~= nil end
+
+	------------------------------------------------------------------
+	-- 1) Drag bar under the window
+	------------------------------------------------------------------
+	local bar = mkBtn(g, {
+		Name = "DragBar", Text = "• • •", Size = UDim2.fromOffset(s(330), s(16)), AnchorPoint = Vector2.new(0.5, 0),
+		TextSize = s(12), ZIndex = 50, Active = true,
+	}, C.surfaceHi, 0.2, C.textMuted)
+	round(bar); stroke(bar, C.stroke, 1, 0.5)
+
+	local function placeBar()
+		if not alive() then return end
+		local ap, asz = mf.AbsolutePosition, mf.AbsoluteSize
+		local maxY = g.AbsoluteSize.Y - s(24)
+		local bottom = ap.Y + math.max(asz.Y, mf.Size.Y.Offset * resizeScale.Scale)
+		local y = math.min(bottom + s(90), maxY)
+		bar.Position = UDim2.fromOffset(math.floor(ap.X + asz.X / 2), math.floor(y))
+		bar.Visible = mf.Visible
+	end
+	mf:GetPropertyChangedSignal("AbsolutePosition"):Connect(placeBar)
+	mf:GetPropertyChangedSignal("AbsoluteSize"):Connect(placeBar)
+	mf:GetPropertyChangedSignal("Visible"):Connect(placeBar)
+	g:GetPropertyChangedSignal("AbsoluteSize"):Connect(placeBar)
+	placeBar()
+	task.defer(placeBar)
+
+	local bDrag, bStart, bPos = false, nil, nil
+	bar.InputBegan:Connect(function(input)
+		if isPressX(input) then bDrag, bStart, bPos = true, input.Position, mf.Position end
+	end)
+	track(uis.InputChanged:Connect(function(input)
+		if bDrag and isMoveX(input) then
+			local d = input.Position - bStart
+			mf.Position = UDim2.new(bPos.X.Scale, bPos.X.Offset + d.X, bPos.Y.Scale, bPos.Y.Offset + d.Y)
+		end
+	end))
+	track(uis.InputEnded:Connect(function(input)
+		if bDrag and isPressX(input) then bDrag = false end
+	end))
+
+	------------------------------------------------------------------
+	-- 2) Wheel data (pages of 8 slots), saved to FeEmote_Wheel.json
+	------------------------------------------------------------------
+	local WHEEL_FILE = "FeEmote_Wheel.json"
+	local SLOTS = 8
+	local wheelData = loadJSON(WHEEL_FILE)
+	if type(wheelData.pages) ~= "table" or #wheelData.pages == 0 then
+		wheelData = {pages = {}, cur = 1, used = false}
+	end
+	local function blankPage()
+		local sl = {}
+		for i = 1, SLOTS do sl[i] = false end
+		return {slots = sl}
+	end
+	for pi = 1, math.max(#wheelData.pages, 1) do
+		local pg = wheelData.pages[pi]
+		if type(pg) ~= "table" or type(pg.slots) ~= "table" then pg = blankPage(); wheelData.pages[pi] = pg end
+		for i = 1, SLOTS do
+			local v = pg.slots[i]
+			if type(v) ~= "table" or not tonumber(v.Id) then pg.slots[i] = false end
+		end
+	end
+	wheelData.cur = math.clamp(tonumber(wheelData.cur) or 1, 1, #wheelData.pages)
+	wheelData.used = wheelData.used and true or false
+	local function saveWheel() queueSave(WHEEL_FILE, wheelData) end
+
+	local function getFront()
+		local ok, f = pcall(function() return coreGui.RobloxGui.EmotesMenu.Children.Main.EmotesWheel.Front.EmotesButtons end)
+		if ok then return f end
+		return nil
+	end
+	local function wheelVisible()
+		local ok, v = pcall(function() return coreGui.RobloxGui.EmotesMenu.Children.Main.EmotesWheel.Visible end)
+		return ok and v == true
+	end
+
+	-- slots on the current page, packed in order (the native wheel has no gaps)
+	local lastEntries = nil
+	local function currentEntries()
+		local pg = wheelData.pages[wheelData.cur]
+		local out = {}
+		for i = 1, SLOTS do
+			local sl = pg.slots[i]
+			if sl then out[#out + 1] = {Id = tonumber(sl.Id), Name = tostring(sl.Name or ("Emote " .. tostring(sl.Id))), slot = i} end
+		end
+		return out
+	end
+
+	local function pushImages()
+		if not lastEntries then return end
+		local front = getFront()
+		if not front then return end
+		for idx, e in ipairs(lastEntries) do
+			local ch = front:FindFirstChild(tostring(idx))
+			if ch and ch:IsA("ImageLabel") then
+				local want = "rbxthumb://type=Asset&id=" .. tostring(e.Id) .. "&w=420&h=420"
+				if ch.Image ~= want then ch.Image = want end
+			end
+		end
+	end
+
+	-- keeps the thumbnails right while the wheel is open (the native menu likes to reset them)
+	task.spawn(function()
+		while alive() do
+			if wheelData.used and lastEntries and wheelVisible() then pcall(pushImages) end
+			task.wait(0.4)
+		end
+	end)
+
+	local function applyWheel(quiet)
+		local entries = currentEntries()
+		local char = lp.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local desc = hum and hum:FindFirstChildOfClass("HumanoidDescription")
+		if not desc then
+			if not quiet then toast("Couldn't find your HumanoidDescription", "bad") end
+			return false
+		end
+		if #entries == 0 then
+			lastEntries = nil
+			return false
+		end
+		local tbl, eq, used = {}, {}, {}
+		for _, e in ipairs(entries) do
+			local nm = e.Name
+			if used[nm] then nm = nm .. " #" .. e.slot end
+			used[nm] = true
+			tbl[nm] = {e.Id}
+			eq[#eq + 1] = nm
+		end
+		local ok = pcall(function()
+			desc:SetEmotes(tbl)
+			desc:SetEquippedEmotes(eq)
+		end)
+		if not ok then
+			if not quiet then toast("Couldn't update the emote wheel", "bad") end
+			return false
+		end
+		lastEntries = entries
+		task.delay(0.15, function() pcall(pushImages) end)
+		return true
+	end
+
+	track(lp.CharacterAdded:Connect(function(c)
+		if not wheelData.used then return end
+		task.spawn(function()
+			local hum = c:WaitForChild("Humanoid", 10)
+			if hum then hum:WaitForChild("HumanoidDescription", 10) end
+			task.wait(1.5)
+			if alive() then applyWheel(true) end
+		end)
+	end))
+	if wheelData.used then task.delay(1.5, function() if alive() then applyWheel(true) end end) end
+
+	local function toggleWheel()
+		if wheelData.used then applyWheel(true) end
+		local open = wheelVisible()
+		local ok = pcall(function() guiS:SetEmotesMenuOpen(not open) end)
+		if not ok then toast("Emote wheel isn't available here", "bad"); return end
+		if not open then
+			task.delay(0.5, function()
+				if alive() and not wheelVisible() then toast("This game has the emote wheel disabled", "bad") end
+			end)
+		end
+	end
+
+	------------------------------------------------------------------
+	-- 3) Slot editor inside the right panel (ATv1 style):
+	--    the "Wheel" button swaps the preview for a grid of slot buttons
+	------------------------------------------------------------------
+	local wf = new("Frame", {
+		Name = "WheelEditor", Position = masterViewport.Position, Size = masterViewport.Size,
+		BackgroundColor3 = C.overlay, BackgroundTransparency = 0.15, BorderSizePixel = 0, Visible = false, ClipsDescendants = true,
+	}, rightP)
+	corner(wf, s(12)); stroke(wf, C.stroke, 1, 0.5)
+	local WP = s(8)
+	local wfW = masterViewport.Size.X.Offset - WP * 2
+
+	local pageRow = new("Frame", {Position = UDim2.fromOffset(WP, s(8)), Size = UDim2.fromOffset(wfW, s(26)), BackgroundTransparency = 1}, wf)
+	new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, s(4)), VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, pageRow)
+	local function smallBtn(text, order, bg)
+		local b = mkBtn(pageRow, {Text = text, Size = UDim2.fromOffset(s(26), s(26)), TextSize = s(13), LayoutOrder = order}, bg or C.surface, 0.3, C.text)
+		corner(b, s(8))
+		return b
+	end
+	local prevPg = smallBtn("◀", 1)
+	local pageLbl = new("TextLabel", {Size = UDim2.fromOffset(wfW - s(26) * 4 - s(4) * 4, s(26)), BackgroundTransparency = 1, Text = "Wheel 1 / 1", Font = Enum.Font.GothamBold, TextSize = s(12), TextColor3 = C.text, LayoutOrder = 2}, pageRow)
+	local nextPg = smallBtn("▶", 3)
+	local addPg = smallBtn("+", 4, C.surfaceHi)
+	local delPg = smallBtn("−", 5, Color3.fromRGB(160, 80, 80))
+
+	local slotGrid = new("Frame", {Position = UDim2.fromOffset(WP, s(40)), Size = UDim2.fromOffset(wfW, s(62)), BackgroundTransparency = 1}, wf)
+	local cellW = math.floor((wfW - s(6) * 3) / 4)
+	new("UIGridLayout", {CellSize = UDim2.fromOffset(cellW, s(28)), CellPadding = UDim2.fromOffset(s(6), s(6)), SortOrder = Enum.SortOrder.LayoutOrder}, slotGrid)
+	local slotBtns, selSlot = {}, 1
+	for i = 1, SLOTS do
+		local b = mkBtn(slotGrid, {Text = tostring(i), LayoutOrder = i, TextSize = s(11), TextTruncate = Enum.TextTruncate.AtEnd}, C.surface, 0.5, C.textMuted)
+		corner(b, s(8)); pad(b, s(3), s(3))
+		slotBtns[i] = b
+	end
+
+	local halfW2 = math.floor((wfW - s(6)) / 2)
+	local assignB = mkBtn(wf, {Text = "Assign Selected", Size = UDim2.fromOffset(halfW2, s(30)), Position = UDim2.fromOffset(WP, s(110)), TextSize = s(12)}, C.surfaceHi, 0.35, C.text)
+	corner(assignB, s(9))
+	local clearB = mkBtn(wf, {Text = "Clear Slot", Size = UDim2.fromOffset(halfW2, s(30)), Position = UDim2.fromOffset(WP + halfW2 + s(6), s(110)), TextSize = s(12)}, Color3.fromRGB(160, 80, 80), 0.55, C.text)
+	corner(clearB, s(9))
+	local infoLbl = new("TextLabel", {
+		Position = UDim2.fromOffset(WP, s(146)), Size = UDim2.fromOffset(wfW, s(38)), BackgroundTransparency = 1, Text = "",
+		Font = Enum.Font.Gotham, TextSize = s(11), TextColor3 = C.textMuted, TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+	}, wf)
+
+	local wheelMode = false
+	local refreshWheelUI
+	refreshWheelUI = function(msg)
+		local pg = wheelData.pages[wheelData.cur]
+		pageLbl.Text = "Wheel " .. wheelData.cur .. " / " .. #wheelData.pages
+		for i = 1, SLOTS do
+			local v, b = pg.slots[i], slotBtns[i]
+			local isSel = (i == selSlot)
+			b.Text = v and tostring(v.Name) or tostring(i)
+			setBtn(b, isSel and C.surfaceHi or C.surface, isSel and 0.05 or 0.5, v and C.text or C.textMuted)
+		end
+		if msg then
+			infoLbl.Text = msg
+		else
+			local v = pg.slots[selSlot]
+			local sel = (activeBundle and activeBundle.Name) and ("\nSelected emote: " .. tostring(activeBundle.Name)) or "\nPick an emote in the list first."
+			infoLbl.Text = (v and ("Slot " .. selSlot .. ": " .. tostring(v.Name)) or ("Slot " .. selSlot .. " is empty")) .. sel
+		end
+	end
+
+	local function changed(msg)
+		wheelData.used = true
+		saveWheel()
+		local ok = applyWheel(true)
+		refreshWheelUI(msg or (ok and "Wheel updated." or "Saved. It applies once your character is ready."))
+	end
+
+	for i, b in ipairs(slotBtns) do
+		b.MouseButton1Click:Connect(function()
+			selSlot = i
+			refreshWheelUI()
+		end)
+	end
+	assignB.MouseButton1Click:Connect(function()
+		if not (activeBundle and activeBundle.Id) then
+			refreshWheelUI("Select an emote in the list first.")
+			return
+		end
+		local pg = wheelData.pages[wheelData.cur]
+		pg.slots[selSlot] = {Id = tonumber(activeBundle.Id), Name = tostring(activeBundle.Name or "Emote")}
+		local filled = selSlot
+		selSlot = selSlot % SLOTS + 1
+		changed("Slot " .. filled .. " set to " .. tostring(activeBundle.Name))
+	end)
+	clearB.MouseButton1Click:Connect(function()
+		wheelData.pages[wheelData.cur].slots[selSlot] = false
+		changed("Slot " .. selSlot .. " cleared")
+	end)
+	prevPg.MouseButton1Click:Connect(function()
+		wheelData.cur = wheelData.cur - 1
+		if wheelData.cur < 1 then wheelData.cur = #wheelData.pages end
+		selSlot = 1
+		if wheelData.used then changed() else saveWheel(); refreshWheelUI() end
+	end)
+	nextPg.MouseButton1Click:Connect(function()
+		wheelData.cur = wheelData.cur % #wheelData.pages + 1
+		selSlot = 1
+		if wheelData.used then changed() else saveWheel(); refreshWheelUI() end
+	end)
+	addPg.MouseButton1Click:Connect(function()
+		wheelData.pages[#wheelData.pages + 1] = blankPage()
+		wheelData.cur = #wheelData.pages
+		selSlot = 1
+		saveWheel()
+		refreshWheelUI("New wheel page added.")
+	end)
+	delPg.MouseButton1Click:Connect(function()
+		if #wheelData.pages <= 1 then
+			wheelData.pages[1] = blankPage()
+		else
+			table.remove(wheelData.pages, wheelData.cur)
+			wheelData.cur = math.clamp(wheelData.cur, 1, #wheelData.pages)
+		end
+		selSlot = 1
+		if wheelData.used then changed("Page removed.") else saveWheel(); refreshWheelUI("Page removed.") end
+	end)
+
+	local modeBtn = mkBtn(rightP, {
+		Text = "Wheel", Size = UDim2.fromOffset(s(58), s(24)), Position = UDim2.fromOffset(IP + innerW - s(58) - s(6), IP + s(6)),
+		TextSize = s(12), ZIndex = 10,
+	}, C.surface, 0.15, C.text)
+	corner(modeBtn, s(8)); stroke(modeBtn, C.stroke, 1, 0.5)
+	modeBtn.MouseButton1Click:Connect(function()
+		wheelMode = not wheelMode
+		wf.Visible = wheelMode
+		masterViewport.Visible = not wheelMode
+		modeBtn.Text = wheelMode and "Preview" or "Wheel"
+		if wheelMode then refreshWheelUI() end
+	end)
+	-- keep the "selected emote" line current while the editor is open
+	local lastSel = nil
+	task.spawn(function()
+		while alive() do
+			if wheelMode and activeBundle and activeBundle.Id ~= lastSel then
+				lastSel = activeBundle.Id
+				refreshWheelUI()
+			end
+			task.wait(0.3)
+		end
+	end)
+
+	------------------------------------------------------------------
+	-- 4) Wheel icon at the top of the screen (looks like Roblox's Emotes icon,
+	--    horizontal drag only)
+	------------------------------------------------------------------
+	local ICON = s(46)
+	local holder = new("Frame", {
+		Name = "WheelIcon", Size = UDim2.fromOffset(ICON, ICON), AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(math.clamp(tonumber(scriptSettings.wheelIconX) or 0.5, 0.04, 0.96), 0, 0, s(6)),
+		BackgroundTransparency = 1, ZIndex = 60,
+	}, g)
+	local wheelBtn = mkBtn(holder, {Text = "", Size = UDim2.fromOffset(ICON, ICON), ZIndex = 61, Active = true}, C.overlay, 0.1, C.text)
+	round(wheelBtn); stroke(wheelBtn, C.accent2, 1, 0.45)
+
+	-- icon art: tilted rounded square with a face + a small heart (like the Roblox Emotes icon)
+	local face = new("Frame", {
+		Size = UDim2.fromOffset(s(22), s(22)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, -s(2), 0.5, -s(2)),
+		BackgroundTransparency = 1, Rotation = -8, ZIndex = 62,
+	}, wheelBtn)
+	corner(face, s(7)); stroke(face, C.text, 2, 0)
+	for _, fx in ipairs({0.3, 0.68}) do
+		local eye = new("Frame", {
+			Size = UDim2.fromOffset(s(3), s(5)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(fx, 0.36),
+			BackgroundColor3 = C.text, BorderSizePixel = 0, ZIndex = 63,
+		}, face)
+		round(eye)
+	end
+	local smileClip = new("Frame", {
+		Size = UDim2.fromOffset(s(10), s(5)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.66),
+		BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 63,
+	}, face)
+	local ring = new("Frame", {Size = UDim2.fromOffset(s(10), s(10)), Position = UDim2.fromOffset(0, -s(5)), BackgroundTransparency = 1, ZIndex = 63}, smileClip)
+	round(ring); stroke(ring, C.text, 2, 0)
+	local heartBack = new("Frame", {
+		Size = UDim2.fromOffset(s(16), s(16)), AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -s(5), 1, -s(5)),
+		BackgroundColor3 = C.overlay, BorderSizePixel = 0, ZIndex = 64,
+	}, wheelBtn)
+	round(heartBack)
+	new("TextLabel", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "♥", Font = Enum.Font.GothamBold, TextSize = s(13),
+		TextColor3 = C.text, ZIndex = 65,
+	}, heartBack)
+
+	local iDrag, iMoved, iStartX, iStartFrac = false, false, 0, 0.5
+	wheelBtn.InputBegan:Connect(function(input)
+		if isPressX(input) then
+			iDrag, iMoved = true, false
+			iStartX = input.Position.X
+			iStartFrac = holder.Position.X.Scale
+		end
+	end)
+	track(uis.InputChanged:Connect(function(input)
+		if not iDrag or not isMoveX(input) then return end
+		local dx = input.Position.X - iStartX
+		if not iMoved and math.abs(dx) < 6 then return end
+		iMoved = true
+		local W = math.max(g.AbsoluteSize.X, 1)
+		local margin = (holder.AbsoluteSize.X / 2 + s(4)) / W
+		holder.Position = UDim2.new(math.clamp(iStartFrac + dx / W, margin, 1 - margin), 0, 0, s(6))
+	end))
+	track(uis.InputEnded:Connect(function(input)
+		if iDrag and isPressX(input) then
+			iDrag = false
+			if iMoved then
+				scriptSettings.wheelIconX = holder.Position.X.Scale
+				saveSettings()
+			end
+		end
+	end))
+	wheelBtn.MouseButton1Click:Connect(function()
+		if iMoved then iMoved = false; return end
+		toggleWheel()
+	end)
+end)
+if not okWheel then warn("[Emote Studio] wheel module error: " .. tostring(errWheel)) end
+
+track(uis.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.RightControl then
+		if mf.Visible then hideToPill() else showFromPill() end
+	elseif input.KeyCode == Enum.KeyCode.Escape and confirmOverlay.Visible then
+		hideConfirm()
+	elseif input.KeyCode == Enum.KeyCode.Escape and logOpen then
+		setLogOpen(false)
+	elseif input.KeyCode == Enum.KeyCode.Escape and helpOpen then
+		helpOpen = false
+		helpPanel.Visible = false
+		helpText.TextTransparency = 1
+		helpPanel.BackgroundTransparency = 1
+		setBtn(helpBtn, C.surface, 0.25, C.textDim)
+    elseif input.KeyCode == Enum.KeyCode.Escape and settingsOpen then
+        settingsOpen = false
+        settingsPanel.Visible = false
+        settingsPanel.BackgroundTransparency = 1
+        setBtn(settingsBtn, C.surface, 0.2, C.textDim)
+	end
+end))
+
+env.EmoteStudioCleanup = function()
+	fetchQueueAlive = false
+	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+	table.clear(connections)
+	for obj in pairs(spinning) do spinning[obj] = nil end
+	for obj, d in pairs(shimmers) do
+		pcall(function() d[2]:Cancel() end)
+		pcall(function() d[1]:Destroy() end)
+		shimmers[obj] = nil
+	end
+	if masterTrack then pcall(function() masterTrack:Stop(0) end) end
+	stopEmote(0)
+	stopSitEmote(0)
+	onEmoteChanged = nil
+	pcall(saveSettings)
+	pcall(function() if rigTemplate then rigTemplate:Destroy(); rigTemplate = nil end end)
+	tweenShutdown()
+	pcall(function() g:Destroy() end)
+	env.EmoteStudio = nil
+	env.EmoteStudioCleanup = nil
+end
+
+runSearch("")
+
+env.EmoteStudio = {gui = g, main = mf}
+
+-- open the update log automatically when the script starts
+task.delay(1, function()
+	if g and g.Parent and not logOpen then setLogOpen(true) end
+end)
+
+end)
+
+if not uiOk then
+	warn("[Emote Studio] BUILD ERROR: " .. tostring(uiErr))
+	dbg("BUILD ERROR: " .. tostring(uiErr))
+else
+	dbg("ui built successfully")
+
+	pcall(function()
+		local mf2 = env.EmoteStudio and env.EmoteStudio.main
+		if not mf2 then return end
+
+		local us = mf2:FindFirstChildOfClass("UIScale") or Instance.new("UIScale", mf2)
+		local targetScale = us.Scale
+		us.Scale = targetScale * 0.86
+
+		local origPos = mf2.Position
+		mf2.Position = origPos + UDim2.fromOffset(0, 26)
+
+		local targets = collectFade(mf2)
+
+		for _, tg in ipairs(targets) do
+			if tg.bgT < 1 then tg.obj.BackgroundTransparency = 1 end
+			if tg.txtT and tg.txtT < 1 then tg.obj.TextTransparency = 1 end
+		end
+
+		tw(mf2, 0.55, {Position = origPos}, Enum.EasingStyle.Quint)
+		tw(us, 0.7, {Scale = targetScale}, Enum.EasingStyle.Back)
+
+		for _, tg in ipairs(targets) do
+			local props
+			if tg.bgT < 1 then props = {BackgroundTransparency = tg.bgT} end
+			if tg.txtT and tg.txtT < 1 then
+				props = props or {}
+				props.TextTransparency = tg.txtT
+			end
+			if props then tw(tg.obj, 0.55, props, Enum.EasingStyle.Quint) end
+		end
+	end)
+end

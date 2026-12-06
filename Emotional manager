@@ -1630,7 +1630,7 @@ local LOG_TEXT = table.concat({
 	'<b>v2.4</b>',
 	'•  <b>Sit Edit only works when sitting freely.</b> If you sit on a seat or a vehicle, your character goes back to the default sit pose (no emote, no sit height).',
 	'•  Added a note about this in the Sit Edit tab.',
-	'•  <b>Emote speed moved to the preview</b> (above Play Emote and Stop). The slider is gone: tap the number to type any speed, or use − and + (steps of 0.5, hold to repeat). The range is now <b>x0 to x50</b>, and x0 freezes (pauses) the emote.',
+	'•  <b>Emote speed moved to the preview</b> (above Play Emote and Stop). The slider is gone: tap the number to type any speed, or use − and + (steps of 0.1, hold to repeat). The range is now <b>x0 to x50</b>, and x0 freezes (pauses) the emote.',
 	'•  Fixed: the speed now also applies to the emote on your character (and the sit emote), not only to the preview. It retimes every emote track that is really playing, the same way ATv1 retimes its animations.',
 	'•  <b>Chat to sit.</b> Send a message that starts with the word <b>sit</b> and your character sits down. Only the first word counts.',
 	'•  The update log now opens by itself when the script starts.',
@@ -1886,7 +1886,7 @@ round(statusChip); pad(statusChip, s(12), s(12))
 
 -- Emote speed: [-]  x1.00 (tap to type)  [+]   range x0 (pause) to x50
 local SPEED_MAX = 50
-local SPEED_STEP = 0.5
+local SPEED_STEP = 0.1
 local speedBox
 local function fmtSpeed(v) return string.format("x%.2f", v) end
 -- Like ATv1: don't trust one stored track, look at every track that is really playing on
@@ -3237,7 +3237,7 @@ local okWheel, errWheel = pcall(function()
 	-- 1) Drag bar under the window
 	------------------------------------------------------------------
 	local bar = mkBtn(g, {
-		Name = "DragBar", Text = "• • •", Size = UDim2.fromOffset(s(230), s(16)), AnchorPoint = Vector2.new(0.5, 0),
+		Name = "DragBar", Text = "• • •", Size = UDim2.fromOffset(s(330), s(16)), AnchorPoint = Vector2.new(0.5, 0),
 		TextSize = s(12), ZIndex = 50, Active = true,
 	}, C.surfaceHi, 0.2, C.textMuted)
 	round(bar); stroke(bar, C.stroke, 1, 0.5)
@@ -3552,7 +3552,7 @@ local okWheel, errWheel = pcall(function()
 	local ICON = s(46)
 	local holder = new("Frame", {
 		Name = "WheelIcon", Size = UDim2.fromOffset(ICON, ICON), AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(math.clamp(tonumber(scriptSettings.wheelIconX) or 0.5, 0.04, 0.96), 0, 0, s(6)),
+		Position = UDim2.new(math.clamp(tonumber(scriptSettings.wheelIconX) or 0.5, 0.04, 0.96), 0, 0, s(28)),
 		BackgroundTransparency = 1, ZIndex = 60,
 	}, g)
 	local wheelBtn = mkBtn(holder, {Text = "", Size = UDim2.fromOffset(ICON, ICON), ZIndex = 61, Active = true}, C.overlay, 0.1, C.text)
@@ -3602,7 +3602,7 @@ local okWheel, errWheel = pcall(function()
 		iMoved = true
 		local W = math.max(g.AbsoluteSize.X, 1)
 		local margin = (holder.AbsoluteSize.X / 2 + s(4)) / W
-		holder.Position = UDim2.new(math.clamp(iStartFrac + dx / W, margin, 1 - margin), 0, 0, s(6))
+		holder.Position = UDim2.new(math.clamp(iStartFrac + dx / W, margin, 1 - margin), 0, 0, s(28))
 	end))
 	track(uis.InputEnded:Connect(function(input)
 		if iDrag and isPressX(input) then

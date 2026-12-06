@@ -1,4 +1,4 @@
-local function dbg(msg) pcall(function() print("[Emote Studio] " .. tostring(msg)) end) end
+local function dbg(msg) pcall(function() print("[UGC Anim Studio] " .. tostring(msg)) end) end
 
 local plrs = game:GetService("Players")
 local as = game:GetService("AssetService")
@@ -11,7 +11,7 @@ local mps = game:GetService("MarketplaceService")
 local lp = plrs.LocalPlayer
 
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
-if type(env.EmoteStudioCleanup) == "function" then pcall(env.EmoteStudioCleanup) end
+if type(env.UgcAnimStudioCleanup) == "function" then pcall(env.UgcAnimStudioCleanup) end
 
 local connections = {}
 local function track(c) connections[#connections + 1] = c; return c end
@@ -261,11 +261,38 @@ local function enumItem(enumName, itemName)
 end
 local function setParam(p, name, value) return (pcall(function() p[name] = value end)) end
 
-local CACHE_FILE_NAME = "emote_animation_cache.json"
-local SAVED_BUNDLES_FILE = "FeEmote_Bookmarks.json"
-local HISTORY_FILE = "FeEmote_History.json"
+local m = {
+	["idle1animation"] = "idle", ["idle2animation"] = "idle", ["runanimation"] = "run", ["climbanimation"] = "climb", ["jumpanimation"] = "jump", ["fallanimation"] = "fall",
+	["idleanimation"] = "idle", ["swimidleanimation"] = "swimidle", ["swimanimation"] = "swim", ["walkanimation"] = "walk",
+}
+local reverseM = {
+	["run"] = "runanimation", ["climb"] = "climbanimation", ["jump"] = "jumpanimation", ["fall"] = "fallanimation",
+	["idle"] = "idleanimation", ["swimidle"] = "swimidleanimation", ["swim"] = "swimanimation", ["walk"] = "walkanimation",
+}
+local shortNames = {
+	["idleanimation"] = "Idle", ["idle1animation"] = "Idle1", ["idle2animation"] = "Idle2", ["walkanimation"] = "Walk", ["runanimation"] = "Run", ["jumpanimation"] = "Jump",
+	["fallanimation"] = "Fall", ["climbanimation"] = "Climb", ["swimidleanimation"] = "S.Idle", ["swimanimation"] = "Swim",
+}
+local buttonOrder = {"idleanimation", "walkanimation", "runanimation", "jumpanimation", "fallanimation", "climbanimation", "swimidleanimation", "swimanimation"}
+local CARD_ORDER = {"idleanimation", "walkanimation", "runanimation", "jumpanimation", "fallanimation", "climbanimation", "swimanimation"}
+local DESC_FOLDERS = {
+	IdleAnimation = {"idle"}, WalkAnimation = {"walk"}, RunAnimation = {"run"}, JumpAnimation = {"jump"},
+	FallAnimation = {"fall"}, ClimbAnimation = {"climb"}, SwimAnimation = {"swim", "swimidle"},
+}
+local ASSET_TYPE_IDS = {
+	[48] = "climbanimation", [50] = "fallanimation", [51] = "idleanimation", [52] = "jumpanimation",
+	[53] = "runanimation", [54] = "swimanimation", [55] = "walkanimation",
+}
+
+local CACHE_FILE_NAME = "animation_bundle_data_cache.json"
+local ANIM_CACHE_URL = "https://raw.githubusercontent.com/TribalFootball/TuffTeto/main/animation_bundle_data_cache.json"
+local EQUIPPED_FILE = "FeUgcAnim.json"
+local SAVED_BUNDLES_FILE = "FeUgcAnim_Bookmarks.json"
+local HISTORY_FILE = "FeUgcAnim_History.json"
 local HISTORY_MAX = 30
-local SETTINGS_FILE = "FeEmote_Settings.json"
+local PRESETS_FILE = "FeUgcAnim_Presets.json"
+local SETTINGS_FILE = "FeUgcAnim_Settings.json"
+local LAST_PACK_FILE = "FeUgcAnim_LastPack.json"
 
 local function loadJSON(file)
 	local ok, content = pcall(function()
@@ -291,54 +318,138 @@ local function queueSave(file, data)
 	end)
 end
 
-local assetCache, inflight, metaCache = {}, {}, {}
+local assetCache, inflight, detailsCache, metaCache = {}, {}, {}, {}
 local fileCache = loadJSON(CACHE_FILE_NAME)
+local equippedAnims = loadJSON(EQUIPPED_FILE)
 local savedBookmarks = loadJSON(SAVED_BUNDLES_FILE)
 local historyList = loadJSON(HISTORY_FILE)
+local presetList = loadJSON(PRESETS_FILE)
 local scriptSettings = loadJSON(SETTINGS_FILE)
+local lastPackData = loadJSON(LAST_PACK_FILE)
 
+if next(presetList) ~= nil and presetList[1] == nil then presetList = {} end
 if next(historyList) ~= nil and historyList[1] == nil then historyList = {} end
 
-if type(scriptSettings.emoteSpeed) ~= "number" then scriptSettings.emoteSpeed = 1 end
-if scriptSettings.loopEmote == nil then scriptSettings.loopEmote = true end
-if scriptSettings.stopOnMove == nil then scriptSettings.stopOnMove = true end
-if scriptSettings.sitEnabled == nil then scriptSettings.sitEnabled = true end
-if type(scriptSettings.sitHeight) ~= "number" then scriptSettings.sitHeight = 0 end
+if not scriptSettings.globalSpeed then scriptSettings.globalSpeed = 1 end
+if not scriptSettings.customSpeeds then scriptSettings.customSpeeds = {} end
+if scriptSettings.advanceSpeed == nil then scriptSettings.advanceSpeed = false end
+if scriptSettings.syncAnimation == nil then scriptSettings.syncAnimation = true end
+if scriptSettings.advanceAnimationEdit == nil then scriptSettings.advanceAnimationEdit = false end
+if scriptSettings.idle1Enabled == nil then scriptSettings.idle1Enabled = true end
+if scriptSettings.idle2Enabled == nil then scriptSettings.idle2Enabled = true end
+if scriptSettings.restoreLastPack == nil then scriptSettings.restoreLastPack = false end
+if scriptSettings.forceAnimation == nil then scriptSettings.forceAnimation = false end
 
 local function saveSettings() saveJSON(SETTINGS_FILE, scriptSettings) end
 
-local onEmoteChanged -- assigned by the UI
+task.spawn(function()
+	local ok, body = pcall(function() return game:HttpGet(ANIM_CACHE_URL) end)
+	if ok and type(body) == "string" then
+		local ok2, data = pcall(function() return hs:JSONDecode(body) end)
+		if ok2 and type(data) == "table" then
+			for k, v in pairs(data) do if not fileCache[k] then fileCache[k] = v end end
+			queueSave(CACHE_FILE_NAME, fileCache)
+		end
+	end
+end)
 
-local function say(text, kind)
-	if toast then toast(text, kind) end
+local function normType(t) return (string.lower(tostring(t or "")):gsub("[%s_%-]", "")) end
+
+local function classifyItem(item)
+	local n = tonumber(item.AssetType)
+	if n and ASSET_TYPE_IDS[n] then return ASSET_TYPE_IDS[n] end
+	local lt = normType(item.AssetType)
+	if lt == "swimanimation" or shortNames[lt] then return lt end
+	local nm = string.lower(tostring(item.Name or ""))
+	if nm:find("swim") then return "swimanimation" end
+	if nm:find("idle") then return "idleanimation" end
+	if nm:find("walk") then return "walkanimation" end
+	if nm:find("run") then return "runanimation" end
+	if nm:find("jump") then return "jumpanimation" end
+	if nm:find("fall") then return "fallanimation" end
+	if nm:find("climb") then return "climbanimation" end
+	return nil
 end
 
-------------------------------------------------------------------------
--- Emote animation loading
-------------------------------------------------------------------------
--- A catalog emote is a single asset. Loading it through GetObjects gives us
--- the real Animation instance; if that fails we fall back to using the asset
--- id directly as an AnimationId.
-local function fetchAnimations(id)
-	local t, ser = {}, {}
-	pcall(function()
-		local objs = game:GetObjects("rbxassetid://" .. tostring(id))
-		if not objs then return end
-		local function processItem(item)
-			if item:IsA("Animation") and item.AnimationId ~= "" then
-				t[#t + 1] = item:Clone()
-				ser[#ser + 1] = {Name = item.Name, AnimationId = item.AnimationId}
+local function mapBundleItems(items)
+	local map = {}
+	for _, item in ipairs(items or {}) do
+		local slot = classifyItem(item)
+		if slot then
+			local payload = {Id = item.Id, Name = item.Name, AssetType = slot}
+			if slot == "swimanimation" then
+				map.swimanimation = payload
+				map.swimidleanimation = payload
+			else
+				map[slot] = payload
 			end
 		end
-		for _, o in ipairs(objs) do
-			processItem(o)
-			for _, c in ipairs(o:GetDescendants()) do processItem(c) end
+	end
+	if map.idleanimation then
+		map.idle1animation = map.idleanimation
+		map.idle2animation = map.idleanimation
+	end
+	return map
+end
+
+local function slotToDescProp(assetType)
+	local lt = normType(assetType)
+	if lt:find("idle") and not lt:find("swim") then return "IdleAnimation"
+	elseif lt:find("walk") then return "WalkAnimation"
+	elseif lt:find("run") then return "RunAnimation"
+	elseif lt:find("jump") then return "JumpAnimation"
+	elseif lt:find("fall") then return "FallAnimation"
+	elseif lt:find("climb") then return "ClimbAnimation"
+	elseif lt:find("swim") then return "SwimAnimation"
+	end
+	return "IdleAnimation"
+end
+
+local function fetchAnimations(id, bundleId, assetType)
+	local t, ser = {}, {}
+	local descProp = slotToDescProp(assetType)
+	pcall(function()
+		local desc = Instance.new("HumanoidDescription")
+		desc[descProp] = tonumber(id)
+		local dummy = plrs:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R15)
+		local animate = dummy:FindFirstChild("Animate")
+		if animate then
+			for _, folderName in ipairs(DESC_FOLDERS[descProp] or {}) do
+				local folder = animate:FindFirstChild(folderName)
+				if folder then
+					local children = folder:GetChildren()
+					table.sort(children, function(a, b) return a.Name < b.Name end)
+					for _, child in ipairs(children) do
+						if child:IsA("Animation") and child.AnimationId ~= "" then
+							local clone = child:Clone()
+							t[#t + 1] = clone
+							ser[#ser + 1] = {Name = clone.Name, AnimationId = clone.AnimationId, BundleId = tostring(bundleId)}
+						end
+					end
+				end
+			end
 		end
+		dummy:Destroy()
 	end)
+	if #t == 0 then
+		pcall(function()
+			local objs = game:GetObjects("rbxassetid://" .. tostring(id))
+			if objs and #objs > 0 then
+				local function processItem(item)
+					if item:IsA("Animation") then
+						t[#t + 1] = item:Clone()
+						ser[#ser + 1] = {Name = item.Name, AnimationId = item.AnimationId, BundleId = tostring(bundleId)}
+					end
+				end
+				processItem(objs[1])
+				for _, c in ipairs(objs[1]:GetDescendants()) do processItem(c) end
+			end
+		end)
+	end
 	return t, ser
 end
 
-local function get(id)
+local function get(id, bundleId, assetType)
 	local sid = tostring(id)
 	if assetCache[sid] then return assetCache[sid] end
 	local cached = fileCache[sid]
@@ -347,7 +458,7 @@ local function get(id)
 		for _, d in ipairs(cached) do
 			if d.AnimationId and d.AnimationId ~= "" then
 				local a = Instance.new("Animation")
-				a.Name = d.Name or "Emote"
+				a.Name = d.Name or "Anim"
 				a.AnimationId = d.AnimationId
 				rebuilt[#rebuilt + 1] = a
 			end
@@ -360,7 +471,7 @@ local function get(id)
 		return assetCache[sid] or {}
 	end
 	inflight[sid] = true
-	local ok, t, ser = pcall(fetchAnimations, id)
+	local ok, t, ser = pcall(fetchAnimations, id, bundleId, assetType)
 	inflight[sid] = nil
 	if not ok or type(t) ~= "table" then return {} end
 	if #t > 0 then
@@ -377,263 +488,597 @@ local function clearAssetCache(id)
 	queueSave(CACHE_FILE_NAME, fileCache)
 end
 
-local function normalizeAnimationId(value)
-	local raw = tostring(value or "")
-	local digits = raw:match("(%d+)")
-	return digits or raw
+local function getSpecificTrack(fetchedTracks, targetType)
+	if #fetchedTracks == 0 then return nil end
+	if targetType == "swimidleanimation" then
+		for _, tr in ipairs(fetchedTracks) do
+			if string.lower(tr.Name):find("idle") then return tr end
+		end
+		return fetchedTracks[2] or fetchedTracks[1]
+	elseif targetType == "swimanimation" then
+		for _, tr in ipairs(fetchedTracks) do
+			if string.lower(tr.Name) == "swim" then return tr end
+		end
+	end
+	return fetchedTracks[1]
 end
 
--- Candidate animations for an emote: whatever GetObjects gave us, then the raw
--- asset id as a last resort.
-local function addDirect(list, payload)
-	local direct = normalizeAnimationId(payload.Id)
-	local haveDirect = false
-	for _, a in ipairs(list) do
-		if normalizeAnimationId(a.AnimationId) == direct then haveDirect = true; break end
-	end
-	if not haveDirect and direct ~= "" then
-		local a = Instance.new("Animation")
-		a.Name = payload.Name or "Emote"
-		a.AnimationId = "rbxassetid://" .. direct
-		list[#list + 1] = a
-	end
-	return list
-end
-
--- Never yields and never calls GetObjects: only what is already cached, plus the
--- raw asset id. Used by the grid cards so changing page cannot stall the client.
-local function getCachedTracks(payload)
-	local sid = tostring(payload.Id)
-	local list = {}
-	local cached = assetCache[sid]
-	if not cached then
-		local f = fileCache[sid]
-		if type(f) == "table" and #f > 0 then
-			cached = {}
-			for _, d in ipairs(f) do
+local function getTracksFor(payload, slot)
+	if payload.Direct then
+		if not payload.Tracks then
+			local out = {}
+			for _, d in ipairs(payload.Direct) do
 				if d.AnimationId and d.AnimationId ~= "" then
 					local a = Instance.new("Animation")
-					a.Name = d.Name or "Emote"
+					a.Name = d.Name or "Anim"
 					a.AnimationId = d.AnimationId
-					cached[#cached + 1] = a
+					out[#out + 1] = a
 				end
 			end
-			if #cached > 0 then assetCache[sid] = cached else cached = nil end
+			payload.Tracks = out
 		end
-	end
-	for _, a in ipairs(cached or {}) do list[#list + 1] = a end
-	local hasReal = #list > 0
-	return addDirect(list, payload), hasReal
-end
-
--- Full lookup (may call GetObjects, which can freeze the client for a moment).
-local function getTracksFor(payload)
-	local list = {}
-	for _, a in ipairs(get(payload.Id)) do list[#list + 1] = a end
-	return addDirect(list, payload)
-end
-
--- Attempt 1 uses the cache when it holds the real animation(s); otherwise (or on
--- later attempts) do the full lookup. The raw emote asset id alone is NOT an
--- animation, so playing it by itself only produces a T-pose.
-local function resolveTracks(payload, attempt)
-	if attempt == 1 then
-		local list, hasReal = getCachedTracks(payload)
-		if hasReal then return list end
-	end
-	return getTracksFor(payload)
-end
-
--- One-at-a-time GetObjects queue for the grid previews, so the client never
--- gets a burst of freezes when a page of cards loads.
-local fetchQueue, fetchQueued, fetchWorker = {}, {}, false
-local fetchQueueAlive = true
-local function queueFetch(id)
-	local sid = tostring(id)
-	if assetCache[sid] or fetchQueued[sid] then return end
-	fetchQueued[sid] = true
-	fetchQueue[#fetchQueue + 1] = sid
-	if fetchWorker then return end
-	fetchWorker = true
-	task.spawn(function()
-		while fetchQueueAlive and #fetchQueue > 0 do
-			local sid2 = table.remove(fetchQueue, 1)
-			if not assetCache[sid2] then pcall(get, sid2) end
-			fetchQueued[sid2] = nil
-			task.wait(0.35)
+		if slot == "idle1animation" or slot == "idle2animation" then
+			local index = slot == "idle1animation" and 1 or 2
+			local source = payload.Tracks[index]
+			if not source then return {} end
+			local copy = source:Clone()
+			copy.Name = index == 1 and "Animation1" or "Animation2"
+			return {copy}
 		end
-		fetchWorker = false
-	end)
+		return payload.Tracks
+	end
+	local list = get(payload.Id, nil, payload.AssetType)
+	if #list == 0 then return {} end
+	if slot == "idle1animation" or slot == "idle2animation" then
+		local index = slot == "idle1animation" and 1 or 2
+		local source = list[index]
+		if not source then return {} end
+		local copy = source:Clone()
+		copy.Name = index == 1 and "Animation1" or "Animation2"
+		return {copy}
+	end
+	if slot == "idleanimation" then return list end
+	local spec = getSpecificTrack(list, slot)
+	return spec and {spec} or {}
 end
 
 local function preloadAnimations(list)
 	if #list > 0 then pcall(function() cp:PreloadAsync(list) end) end
 end
 
-------------------------------------------------------------------------
--- History
-------------------------------------------------------------------------
-local function recordHistory(id, name)
-	if not id then return end
-	local key = tostring(id)
-	for i = #historyList, 1, -1 do
-		if tostring(historyList[i].Id) == key then table.remove(historyList, i) end
+local function findStoredEntry(key)
+	local e = savedBookmarks[key]
+	if type(e) == "table" and e.Items then return e end
+	for _, h in ipairs(historyList) do
+		if tostring(h.Id) == key and h.Items then return h end
 	end
-	local mt = metaCache[key] or {}
-	table.insert(historyList, 1, {
-		Id = id, Name = name or "Unknown", Time = os.time(), Kind = mt.kind, Amount = mt.amount, Creator = mt.creator,
-	})
-	while #historyList > HISTORY_MAX do table.remove(historyList) end
-	saveJSON(HISTORY_FILE, historyList)
-	if onHistoryChanged then onHistoryChanged() end
-end
-
-------------------------------------------------------------------------
--- Emote playback on the player's character
-------------------------------------------------------------------------
-local emoteState = {track = nil, id = nil, name = nil, startedAt = 0, gen = 0}
-
-local function notifyEmote()
-	if onEmoteChanged then pcall(onEmoteChanged) end
-end
-
-local function stopEmote(fade)
-	emoteState.gen += 1
-	local tr = emoteState.track
-	emoteState.track, emoteState.id, emoteState.name = nil, nil, nil
-	if tr then pcall(function() tr:Stop(fade or 0.2) end) end
-	notifyEmote()
-end
-
-local function getCharacterAnimator()
-	local char = lp.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not hum then return nil end
-	local animator = hum:FindFirstChildOfClass("Animator")
-	if not animator then
-		animator = Instance.new("Animator")
-		animator.Parent = hum
-	end
-	return animator, hum
-end
-
-local function loadAndPlay(animator, animation, loopOverride)
-	local ok, tr = pcall(function()
-		local own = Instance.new("Animation")
-		own.Name = "ESEmote"
-		own.AnimationId = animation.AnimationId
-		local t = animator:LoadAnimation(own)
-		t.Priority = Enum.AnimationPriority.Action4
-		if loopOverride == nil then t.Looped = scriptSettings.loopEmote and true or false else t.Looped = loopOverride end
-		t:Play(0.15, 1, scriptSettings.emoteSpeed or 1)
-		-- if another script (e.g. ATv1) changes this track's speed, put the chosen speed back at once
-		pcall(function()
-			local conn
-			conn = t:GetPropertyChangedSignal("Speed"):Connect(function()
-				local want = scriptSettings.emoteSpeed or 1
-				local okS, cur = pcall(function() return t.Speed end)
-				if okS and type(cur) == "number" and math.abs(cur - want) > 0.001 then
-					pcall(function() t:AdjustSpeed(want) end)
-				end
-			end)
-			t.Stopped:Connect(function() if conn then conn:Disconnect() end end)
-		end)
-		return t
-	end)
-	if not ok or not tr then return nil end
-	-- heavy / not yet downloaded animations need a moment; a track with Length 0
-	-- has no keyframes (bad id) and would just freeze the rig in a T-pose.
-	local t0 = os.clock()
-	while os.clock() - t0 < 3 do
-		task.wait(0.05)
-		if tr.IsPlaying and tr.Length > 0 then return tr end
-	end
-	pcall(function() tr:Stop(0) end)
 	return nil
 end
 
--- returns true on success, false + message on failure, nil if superseded
-local function playEmote(id, name)
-	local animator, hum = getCharacterAnimator()
-	if not animator or not hum then return false, "No character found" end
-	if hum.RigType == Enum.HumanoidRigType.R6 then return false, "R6 detected. Emotes need an R15 rig" end
-	if hum.Health <= 0 then return false, "Your character is dead" end
-
-	emoteState.gen += 1
-	local myGen = emoteState.gen
-	local prev = emoteState.track
-	emoteState.track, emoteState.id, emoteState.name = nil, nil, nil
-	if prev then pcall(function() prev:Stop(0.1) end) end
-	notifyEmote()
-
-	for attempt = 1, 2 do
-		local list
-		list = resolveTracks({Id = id, Name = name}, attempt)
-		preloadAnimations(list)
-		if myGen ~= emoteState.gen then return nil end
-		for _, anim in ipairs(list) do
-			local tr = loadAndPlay(animator, anim)
-			if myGen ~= emoteState.gen then
-				if tr then pcall(function() tr:Stop(0) end) end
-				return nil
-			end
-			if tr then
-				emoteState.track, emoteState.id, emoteState.name = tr, id, name or "Emote"
-				emoteState.startedAt = os.clock()
-				notifyEmote()
-				return true
-			end
-		end
-		clearAssetCache(id) -- retry once with a fresh fetch
-		task.wait(0.4)
-		if myGen ~= emoteState.gen then return nil end
+local function getDetails(id)
+	local key = tostring(id)
+	if detailsCache[key] then return detailsCache[key] end
+	local stored = findStoredEntry(key)
+	if stored then
+		local res = {Items = stored.Items}
+		detailsCache[key] = res
+		return res
 	end
-	return false, "Emote failed to load (you may not be able to use it)"
+	local ok, res = pcall(function() return as:GetBundleDetailsAsync(id) end)
+	if ok and type(res) == "table" and res.Items then
+		detailsCache[key] = res
+		return res
+	end
+	return nil
 end
 
-local function playEmoteById(id, name, onDone)
-	task.spawn(function()
-		local ok, err = playEmote(id, name)
-		if ok then
-			recordHistory(id, name)
-			say("Playing " .. tostring(name or "emote"), "ok")
-		elseif ok == false then
-			say(err or "Couldn't play that emote", "bad")
+local function normalizeAnimationId(value)
+	local raw = tostring(value or "")
+	local digits = raw:match("(%d+)")
+	return digits or raw
+end
+
+local currentMovementSpeed = 0
+
+local function getTargetSpeed(slot)
+	if scriptSettings.syncAnimation then
+		-- Let Roblox's default Animate controller manage Walk/Run playback speed.
+		-- Other animation tracks remain at their normal playback speed.
+		if slot == "walkanimation" or slot == "runanimation" then
+			return nil
 		end
-		if onDone then onDone(ok) end
+		return 1
+	end
+	if scriptSettings.advanceSpeed and slot then
+		return tonumber(scriptSettings.customSpeeds[slot]) or 1
+	end
+	return tonumber(scriptSettings.globalSpeed) or 1
+end
+
+local function applySpeed(track, slot)
+	if not track then return end
+	local speed = getTargetSpeed(slot)
+	-- A nil target means this track is intentionally left to Roblox's native controller.
+	if speed == nil then return end
+	local currentSpeed
+	pcall(function() currentSpeed = track.Speed end)
+	if type(currentSpeed) ~= "number" or math.abs(currentSpeed - speed) > 0.001 then
+		pcall(function() track:AdjustSpeed(speed) end)
+	end
+end
+
+local function getTrackSlot(tr)
+	local animation = tr and tr.Animation
+	if not animation then return nil end
+	local character = lp.Character
+	local animate = character and character:FindFirstChild("Animate")
+	local node = animation
+	local animName = string.lower(tostring(animation.Name or ""))
+	local parentName = animation.Parent and string.lower(tostring(animation.Parent.Name or "")) or ""
+	if parentName == "idle" and animName == "animation1" then return "idle1animation" end
+	if parentName == "idle" and animName == "animation2" then return "idle2animation" end
+	while node and node ~= animate do
+		local slot = reverseM[string.lower(node.Name)]
+		if slot then return slot end
+		node = node.Parent
+	end
+	local targetId = normalizeAnimationId(animation.AnimationId)
+	if animate and targetId ~= "" then
+		for folderName, slot in pairs(reverseM) do
+			local folder = animate:FindFirstChild(folderName)
+			if folder then
+				for _, item in ipairs(folder:GetDescendants()) do
+					if item:IsA("Animation") and normalizeAnimationId(item.AnimationId) == targetId then
+						return slot
+					end
+				end
+			end
+		end
+	end
+	for sName, list in pairs(equippedAnims) do
+		for _, anim in ipairs(list) do
+			if anim.Name == animation.Name or normalizeAnimationId(anim.AnimationId) == targetId then
+				return sName
+			end
+		end
+	end
+	return nil
+end
+
+local climbTrackDirections = setmetatable({}, {__mode = "k"})
+
+local function applyClimbTrackSpeed(tr)
+	local character = lp.Character
+	local human = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not human or not root then
+		pcall(function() tr:AdjustSpeed(0) end)
+		return
+	end
+
+	local verticalSpeed = root.AssemblyLinearVelocity.Y
+	local direction = 0
+	if verticalSpeed > 0.15 then
+		direction = 1
+	elseif verticalSpeed < -0.15 then
+		direction = -1
+	end
+
+	if direction == 0 then
+		pcall(function() tr:AdjustSpeed(0) end)
+		climbTrackDirections[tr] = 0
+		return
+	end
+
+	local configuredSpeed = math.abs(getTargetSpeed("climbanimation"))
+	if configuredSpeed < 0.001 then
+		pcall(function() tr:AdjustSpeed(0) end)
+		climbTrackDirections[tr] = direction
+		return
+	end
+
+	local previousDirection = climbTrackDirections[tr]
+	if previousDirection and previousDirection ~= 0 and previousDirection ~= direction then
+		local length = 0
+		local position = 0
+		pcall(function()
+			length = tr.Length
+			position = tr.TimePosition
+		end)
+		if type(length) == "number" and length > 0 then
+			pcall(function() tr.TimePosition = math.clamp(length - position, 0, length) end)
+		end
+	end
+
+	climbTrackDirections[tr] = direction
+	local targetSpeed = configuredSpeed * direction
+	local currentSpeed
+	pcall(function() currentSpeed = tr.Speed end)
+	if type(currentSpeed) ~= "number" or math.abs(currentSpeed - targetSpeed) > 0.001 then
+		pcall(function() tr:AdjustSpeed(targetSpeed) end)
+	end
+end
+
+local function applyTrackSpeed(tr)
+	local animation = tr and tr.Animation
+	if not animation then return end
+	-- leave Emote Studio's tracks alone: it controls their speed itself
+	if animation.Name == "ESEmote" then return end
+	local pName = animation.Parent and string.lower(animation.Parent.Name) or ""
+	local animationName = string.lower(animation.Name or "")
+	local isTool = pName == "tool" or animationName:find("tool", 1, true) ~= nil
+	if scriptSettings.forceAnimation and isTool then
+		tr:Stop(0)
+		return
+	end
+	local slot = getTrackSlot(tr)
+	if slot == "climbanimation" then
+		applyClimbTrackSpeed(tr)
+	else
+		applySpeed(tr, slot)
+	end
+end
+
+local function applyCurrentCharacterSpeeds()
+	local character = lp.Character
+	local human = character and character:FindFirstChildOfClass("Humanoid")
+	local animator = human and human:FindFirstChildOfClass("Animator")
+	if not animator then return end
+	for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+		applyTrackSpeed(tr)
+	end
+end
+
+local hookedAnimators = setmetatable({}, {__mode = "k"})
+local function hookAnimator(character)
+	if not character then return end
+	task.spawn(function()
+		local human = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 10)
+		if not human or character ~= lp.Character then return end
+		local animator = human:FindFirstChildOfClass("Animator") or human:WaitForChild("Animator", 5)
+		if not animator then
+			animator = Instance.new("Animator")
+			animator.Parent = human
+		end
+		if hookedAnimators[animator] then return end
+		hookedAnimators[animator] = true
+		track(human.Running:Connect(function(speed)
+			currentMovementSpeed = math.max(0, tonumber(speed) or 0)
+			if scriptSettings.syncAnimation then
+				applyCurrentCharacterSpeeds()
+			end
+		end))
+		track(animator.AnimationPlayed:Connect(function(animationTrack)
+			task.defer(function()
+				if animationTrack and animationTrack.IsPlaying then applyTrackSpeed(animationTrack) end
+			end)
+		end))
+		for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+			applyTrackSpeed(tr)
+		end
 	end)
 end
 
--- Emotes end when the character moves or jumps, like the built-in ones.
-track(rs.Heartbeat:Connect(function()
-	local tr = emoteState.track
-	if not tr then return end
-	local age = os.clock() - emoteState.startedAt
-	if not tr.IsPlaying then
-		if age > 0.5 then
-			emoteState.track, emoteState.id, emoteState.name = nil, nil, nil
-			notifyEmote()
-		end
-		return
-	end
-	-- other animation scripts may retime every playing track; keep ours at the chosen speed
-	local want = scriptSettings.emoteSpeed or 1
-	if math.abs(tr.Speed - want) > 0.001 then pcall(function() tr:AdjustSpeed(want) end) end
-	if not scriptSettings.stopOnMove or age < 0.4 then return end
-	local char = lp.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not hum then return end
-	local st = hum:GetState()
-	if hum.MoveDirection.Magnitude > 0.1 or st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall then
-		stopEmote(0.25)
-	end
+track(lp.CharacterAdded:Connect(function(character)
+	currentMovementSpeed = 0
+	hookAnimator(character)
 end))
+if lp.Character then hookAnimator(lp.Character) end
+track(rs.Heartbeat:Connect(applyCurrentCharacterSpeeds))
 
-track(lp.CharacterAdded:Connect(function()
-	emoteState.gen += 1
-	emoteState.track, emoteState.id, emoteState.name = nil, nil, nil
-	notifyEmote()
-end))
+local idleOriginalIds = setmetatable({}, {__mode = "k"})
+local function applyIdleSettings(character, refreshOriginal)
+    if not character then return end
+    local animate = character:FindFirstChild("Animate")
+    local human = character:FindFirstChildOfClass("Humanoid")
+    if not animate or not human or human.RigType == Enum.HumanoidRigType.R6 then return end
+    local idleFolder = animate:FindFirstChild("idle")
+    if not idleFolder then return end
+    local a1 = idleFolder:FindFirstChild("Animation1")
+    local a2 = idleFolder:FindFirstChild("Animation2")
+    if not a1 or not a1:IsA("Animation") or not a2 or not a2:IsA("Animation") then return end
+    local original = idleOriginalIds[character]
+    if not original then original = {}; idleOriginalIds[character] = original end
+    if refreshOriginal or original.one == nil or original.two == nil then
+        original.one = a1.AnimationId
+        original.two = a2.AnimationId
+    end
+    local one = original.one or a1.AnimationId
+    local two = original.two or a2.AnimationId
+    if scriptSettings.idle1Enabled and scriptSettings.idle2Enabled then
+        a1.AnimationId, a2.AnimationId = one, two
+    elseif scriptSettings.idle1Enabled then
+        a1.AnimationId, a2.AnimationId = one, one
+    elseif scriptSettings.idle2Enabled then
+        a1.AnimationId, a2.AnimationId = two, two
+    else
+        a1.AnimationId, a2.AnimationId = "rbxassetid://0", "rbxassetid://0"
+        for _, tr in ipairs(human:GetPlayingAnimationTracks()) do
+            local anim = tr.Animation
+            if anim and string.lower(anim.Name or ""):find("animation[12]") then
+                pcall(function() tr:Stop(0.1) end)
+            end
+        end
+    end
+end
+
+local function createAnimationSnapshot()
+    local snapshot = {}
+    for slot, list in pairs(equippedAnims) do
+        if type(list) == "table" then
+            local copied = {}
+            for _, animation in ipairs(list) do
+                if type(animation) == "table" and type(animation.AnimationId) == "string" then
+                    copied[#copied + 1] = {
+                        Name = tostring(animation.Name or "Animation"),
+                        AnimationId = animation.AnimationId,
+                    }
+                end
+            end
+            if #copied > 0 then snapshot[slot] = copied end
+        end
+    end
+    return snapshot
+end
+
+local sessionAnimationSnapshot = nil
+local initialCharacterProcessed = false
+
+local function saveAnimationSnapshot()
+    lastPackData = type(lastPackData) == "table" and lastPackData or {}
+    lastPackData.Version = 2
+    lastPackData.Animations = createAnimationSnapshot()
+    lastPackData.SavedAt = os.time()
+    saveJSON(LAST_PACK_FILE, lastPackData)
+end
+
+local function equipMap(character, slotMap, persist)
+	if not character then return 0 end
+	local animate = character:FindFirstChild("Animate") or character:WaitForChild("Animate", 5)
+	local human = character:FindFirstChildOfClass("Humanoid")
+	if not animate or not human then return 0 end
+	
+	if human.RigType == Enum.HumanoidRigType.R6 then
+		if toast then toast("R6 detected. Resetting to default.", "bad") end
+		pcall(function() human:ApplyDescription(human:GetAppliedDescription()) end)
+		return 0
+	end
+
+	for _, tr in ipairs(human:GetPlayingAnimationTracks()) do
+		pcall(function() tr:AdjustWeight(0, 0); tr:Stop(0) end)
+	end
+	animate.Disabled = true
+	local count = 0
+	for slot, anims in pairs(slotMap) do
+		local folderName = m[slot]
+		local folder = folderName and animate:FindFirstChild(folderName)
+		if folder and #anims > 0 then
+			local isSingleIdle = slot == "idle1animation" or slot == "idle2animation"
+			local targetName = slot == "idle1animation" and "Animation1" or "Animation2"
+			local saved = {}
+			if isSingleIdle then
+				local existing = {}
+				for _, o in ipairs(folder:GetChildren()) do
+					if o:IsA("Animation") then existing[o.Name] = o.AnimationId end
+				end
+				for _, o in ipairs(folder:GetChildren()) do
+					if o:IsA("Animation") and o.Name == targetName then o:Destroy() end
+				end
+				for _, a in ipairs(anims) do
+					local na = Instance.new("Animation")
+					na.Name = targetName
+					na.AnimationId = a.AnimationId
+					na.Parent = folder
+				end
+				local merged = {}
+				for _, name in ipairs({"Animation1", "Animation2"}) do
+					local found = folder:FindFirstChild(name)
+					if found and found:IsA("Animation") then merged[#merged + 1] = {Name = name, AnimationId = found.AnimationId} end
+				end
+				if persist then equippedAnims.idleanimation = merged; saveJSON(EQUIPPED_FILE, equippedAnims) end
+			else
+				for _, o in ipairs(folder:GetChildren()) do
+					if o:IsA("Animation") then o:Destroy() end
+				end
+				for _, a in ipairs(anims) do
+					local na = Instance.new("Animation")
+					na.Name = a.Name
+					na.AnimationId = a.AnimationId
+					na.Parent = folder
+					saved[#saved + 1] = {Name = a.Name, AnimationId = a.AnimationId}
+				end
+				if persist then equippedAnims[slot] = saved end
+			end
+			count = count + 1
+		end
+	end
+	if persist then
+        saveJSON(EQUIPPED_FILE, equippedAnims)
+        sessionAnimationSnapshot = createAnimationSnapshot()
+        saveAnimationSnapshot()
+    end
+	task.wait(0.05)
+	animate.Disabled = false
+    applyIdleSettings(character, true)
+	return count
+end
+
+local function applyBundleItemsToCharacter(items)
+	local char = lp.Character
+	if not char then return 0 end
+	local slotMap, toLoad = {}, {}
+	for _, slot in ipairs(buttonOrder) do
+		local payload = items[slot]
+		if payload then
+			local list = getTracksFor(payload, slot)
+			if #list > 0 then
+				slotMap[slot] = list
+				for _, a in ipairs(list) do toLoad[#toLoad + 1] = a end
+			end
+		end
+	end
+	preloadAnimations(toLoad)
+	return equipMap(char, slotMap, true)
+end
+
+local capturing = {}
+local function captureBundleData(id)
+	local key = tostring(id)
+	if capturing[key] then return end
+	capturing[key] = true
+	task.spawn(function()
+		local ok = pcall(function()
+			local details = getDetails(id)
+			if not (details and details.Items) then return end
+			local items = {}
+			for _, it in ipairs(details.Items) do
+				items[#items + 1] = {Id = it.Id, Name = it.Name, AssetType = it.AssetType, Type = it.Type}
+			end
+			local anims, seen = {}, {}
+			for slot, payload in pairs(mapBundleItems(details.Items)) do
+				local pid = tostring(payload.Id)
+				if not seen[pid] then
+					seen[pid] = true
+					get(payload.Id, id, payload.AssetType)
+				end
+				local list = fileCache[pid]
+				if type(list) == "table" and #list > 0 then
+					local copy = {}
+					for _, a in ipairs(list) do copy[#copy + 1] = {Name = a.Name, AnimationId = a.AnimationId} end
+					anims[slot] = {Id = payload.Id, List = copy}
+				end
+			end
+			local function store(e)
+				if type(e) == "table" then e.Items, e.Anims = items, anims end
+			end
+			store(savedBookmarks[key])
+			for _, h in ipairs(historyList) do
+				if tostring(h.Id) == key then store(h) end
+			end
+			saveJSON(SAVED_BUNDLES_FILE, savedBookmarks)
+			saveJSON(HISTORY_FILE, historyList)
+		end)
+		capturing[key] = nil
+	end)
+end
+
+local function recordHistory(id, name)
+	if not id then return end
+	local key = tostring(id)
+	local oldItems, oldAnims
+	for i = #historyList, 1, -1 do
+		if tostring(historyList[i].Id) == key then
+			oldItems, oldAnims = historyList[i].Items, historyList[i].Anims
+			table.remove(historyList, i)
+		end
+	end
+	local sv = savedBookmarks[key]
+	if not oldItems and type(sv) == "table" then oldItems, oldAnims = sv.Items, sv.Anims end
+	local mt = metaCache[key] or {}
+	table.insert(historyList, 1, {
+		Id = id, Name = name or "Unknown", Time = os.time(), Kind = mt.kind, Amount = mt.amount, Creator = mt.creator,
+		Items = oldItems, Anims = oldAnims,
+	})
+	while #historyList > HISTORY_MAX do table.remove(historyList) end
+	saveJSON(HISTORY_FILE, historyList)
+	if not oldAnims then captureBundleData(id) end
+	if onHistoryChanged then onHistoryChanged() end
+end
+
+local function wearBundle(bundleId, bundleName, onDone)
+	task.spawn(function()
+		local details = getDetails(bundleId)
+		if details and lp.Character then
+			local n = applyBundleItemsToCharacter(mapBundleItems(details.Items))
+			if n > 0 then 
+				recordHistory(bundleId, bundleName) 
+				lastPackData.Id = bundleId
+                lastPackData.Name = bundleName
+                saveAnimationSnapshot()
+			end
+			if toast then toast(n > 0 and ("Equipped " .. n .. " animations") or "Nothing could be equipped", n > 0 and "ok" or "bad") end
+		elseif toast then
+			toast("Couldn't load that bundle", "bad")
+		end
+		if onDone then onDone() end
+	end)
+end
+
+local ANIMATE_ORIGINAL_KEY = "UgcAnimStudioOriginalAnimate"
+local function captureOriginalAnimate(char, animate)
+    if not char or not animate then return end
+    local cache = env[ANIMATE_ORIGINAL_KEY]
+    if type(cache) == "table" and cache.Char == char and next(cache.Folders or {}) ~= nil then return end
+    if type(cache) == "table" and type(cache.Folders) == "table" then
+        for _, list in pairs(cache.Folders) do
+            for _, c in ipairs(list) do pcall(function() c:Destroy() end) end
+        end
+    end
+    local folders = {}
+    for _, folder in ipairs(animate:GetChildren()) do
+        local list = {}
+        for _, child in ipairs(folder:GetChildren()) do
+            if child:IsA("Animation") then
+                local ok, copy = pcall(function() return child:Clone() end)
+                if ok and copy then list[#list + 1] = copy end
+            end
+        end
+        if #list > 0 then folders[folder.Name] = list end
+    end
+    env[ANIMATE_ORIGINAL_KEY] = {Char = char, Folders = folders}
+end
+
+local function initAutoEquip(char)
+    if not char then return end
+    local isInitialCharacter = not initialCharacterProcessed
+    initialCharacterProcessed = true
+    task.spawn(function()
+        local human = char:WaitForChild("Humanoid", 10)
+        local animate = char:WaitForChild("Animate", 10)
+        if not human or not animate then return end
+        captureOriginalAnimate(char, animate)
+        if human.RigType == Enum.HumanoidRigType.R6 then
+            if toast then toast("R6 detected. Custom animations are not supported.", "bad") end
+            return
+        end
+        local animator = human:WaitForChild("Animator", 5)
+        if not animator then
+            animator = Instance.new("Animator")
+            animator.Parent = human
+        end
+        local idleFolder = animate:FindFirstChild("idle")
+        if idleFolder then
+            local idleAnimation = idleFolder:FindFirstChild("Animation1") or idleFolder:FindFirstChildWhichIsA("Animation")
+            if not idleAnimation then idleFolder:WaitForChild("Animation1", 5) end
+        end
+        captureOriginalAnimate(char, animate) -- re-check once the idle animations have loaded
+        task.wait(0.75)
+        if char ~= lp.Character or human.Health <= 0 then return end
+
+        if isInitialCharacter then
+            if scriptSettings.restoreLastPack then
+                local snapshot = type(lastPackData) == "table" and type(lastPackData.Animations) == "table" and lastPackData.Animations or nil
+                if snapshot and next(snapshot) ~= nil then
+                    sessionAnimationSnapshot = snapshot
+                    equipMap(char, snapshot, false)
+                else
+                    sessionAnimationSnapshot = nil
+                    applyIdleSettings(char, true)
+                end
+            else
+                sessionAnimationSnapshot = nil
+                for slot in pairs(equippedAnims) do equippedAnims[slot] = nil end
+                applyIdleSettings(char, true)
+            end
+        elseif sessionAnimationSnapshot and next(sessionAnimationSnapshot) ~= nil then
+            equipMap(char, sessionAnimationSnapshot, false)
+        else
+            applyIdleSettings(char, true)
+        end
+    end)
+end
+if lp.Character then initAutoEquip(lp.Character) end
+track(lp.CharacterAdded:Connect(initAutoEquip))
 
 local badgeRefs, fetchingMeta = {}, {}
 
@@ -675,7 +1120,7 @@ local function ensureMeta(id, needCreator)
 	if fetchingMeta[key] then return end
 	fetchingMeta[key] = true
 	task.spawn(function()
-		local ok, info = pcall(function() return mps:GetProductInfo(tonumber(id), Enum.InfoType.Asset) end)
+		local ok, info = pcall(function() return mps:GetProductInfo(tonumber(id), Enum.InfoType.Bundle) end)
 		fetchingMeta[key] = nil
 		local mm = metaCache[key] or {}
 		mm.fetched = true
@@ -884,8 +1329,7 @@ end
 local function buildParams(spec)
 	local p = CatalogSearchParams.new()
 	setParam(p, "SearchKeyword", spec.keyword or "")
-	local emoteType = enumItem("AvatarAssetType", "EmoteAnimation")
-	if emoteType then setParam(p, "AssetTypes", {emoteType}) end
+	setParam(p, "BundleTypes", {Enum.BundleType.Animations})
 	local priceFiltered = spec.min ~= nil or spec.max ~= nil
 	setParam(p, "IncludeOffSale", (not spec.saleOnly) and not priceFiltered)
 	setParam(p, "Limit", spec.limit or 120)
@@ -935,7 +1379,7 @@ local function resolveUnknownPrices(items)
 			nextI += 1
 			local info
 			for attempt = 1, 2 do
-				local ok, res = pcall(function() return mps:GetProductInfo(tonumber(key), Enum.InfoType.Asset) end)
+				local ok, res = pcall(function() return mps:GetProductInfo(tonumber(key), Enum.InfoType.Bundle) end)
 				if ok and type(res) == "table" then info = res; break end
 				task.wait(0.4)
 			end
@@ -1098,274 +1542,6 @@ local function buildHistoryList(spec)
 	return list
 end
 
-
-------------------------------------------------------------------------
--- Sit Edit: play a chosen emote instead of the normal sit pose
-------------------------------------------------------------------------
-local SIT_HEIGHT_MIN, SIT_HEIGHT_MAX = -2, 5
-local sitState = {track = nil, gen = 0, phys = nil, char = nil, hum = nil, offsetOn = false}
-
--- Raise / lower the whole body by moving the Root joint (LowerTorso <-> HumanoidRootPart).
--- Animations only write Transform, never C0, so this offset survives the animation.
-local rootJointOf = setmetatable({}, {__mode = "k"})
-local function findRootJoint(model)
-	local cached = rootJointOf[model]
-	if cached and cached.Parent then return cached end
-	local root = model and model:FindFirstChild("HumanoidRootPart")
-	if not root then return nil end
-	local j = model:FindFirstChild("Root", true) -- R15: LowerTorso.Root
-	if not (j and j:IsA("Motor6D") and j.Part0 == root) then
-		j = nil
-		for _, d in ipairs(model:GetDescendants()) do -- any other rig: the joint that hangs off the root part
-			if d:IsA("Motor6D") and d.Part0 == root then j = d; break end
-		end
-	end
-	if j then rootJointOf[model] = j end
-	return j
-end
--- Lift the body by editing the Root joint's Transform AFTER the animator wrote it (every frame).
--- Editing C0 did nothing on the real character, so this works on the animation output instead.
-local liftState = setmetatable({}, {__mode = "k"})
-local function nearCF(a, b)
-	return (a.Position - b.Position).Magnitude < 1e-4 and a.LookVector:Dot(b.LookVector) > 0.99999 and a.UpVector:Dot(b.UpVector) > 0.99999
-end
-local function liftRoot(model, offset)
-	local j = findRootJoint(model)
-	if not j then return false end
-	local st = liftState[j]
-	if not st then st = {}; liftState[j] = st end
-	local cur = j.Transform
-	-- if the animator wrote a new pose since our last write, that is the new original (never stack our own offset)
-	if not st.last or not nearCF(cur, st.last) then st.orig = cur end
-	local c0 = j.C0
-	local want = c0:Inverse() * CFrame.new(0, offset, 0) * c0 * st.orig
-	st.last = want
-	j.Transform = want
-	return true
-end
-local function clearLift(model)
-	local j = model and findRootJoint(model)
-	if j then liftState[j] = nil end
-end
-
--- Keep the character from being knocked over by world physics while the sit emote plays.
-local NO_FALL_STATES = {
-	Enum.HumanoidStateType.FallingDown,
-	Enum.HumanoidStateType.Ragdoll,
-	Enum.HumanoidStateType.Physics,
-}
-
-local function sitPhysicsOff()
-	local ph = sitState.phys
-	sitState.phys = nil
-	if not ph then return end
-	for _, c in ipairs(ph.conns) do pcall(function() c:Disconnect() end) end
-	local hum = sitState.hum
-	if hum and hum.Parent then
-		for st, was in pairs(ph.states) do pcall(function() hum:SetStateEnabled(st, was) end) end
-	end
-	for part, old in pairs(ph.parts) do
-		if part.Parent then pcall(function() part.Massless = old.Massless; part.CanCollide = old.CanCollide end) end
-	end
-end
-
-local function sitPhysicsOn(char, hum)
-	if sitState.phys then return end
-	local ph = {states = {}, parts = {}, list = {}, conns = {}}
-	for _, st in ipairs(NO_FALL_STATES) do
-		local ok, was = pcall(function() return hum:GetStateEnabled(st) end)
-		if ok then ph.states[st] = was else ph.states[st] = true end
-		pcall(function() hum:SetStateEnabled(st, false) end)
-	end
-	local root = char:FindFirstChild("HumanoidRootPart")
-	local function grab(p)
-		-- the root part is left completely alone: it is what holds you up on the ground / the seat
-		if not p:IsA("BasePart") or p == root or ph.parts[p] then return end
-		ph.parts[p] = {Massless = p.Massless, CanCollide = p.CanCollide}
-		ph.list[#ph.list + 1] = p
-		p.Massless = true -- a light character can't tip the seat over
-		p.CanCollide = false
-	end
-	for _, d in ipairs(char:GetDescendants()) do grab(d) end
-	ph.conns[#ph.conns + 1] = char.DescendantAdded:Connect(grab)
-	-- the Humanoid turns collisions back on every physics step, so switch them off again right before each one
-	ph.conns[#ph.conns + 1] = rs.Stepped:Connect(function()
-		for _, p in ipairs(ph.list) do
-			if p.Parent and p.CanCollide then p.CanCollide = false end
-		end
-	end)
-	sitState.phys = ph
-end
-
--- Invisible platform (local only) under a character that sits without a seat. It stands on the ground
--- plus the sit height, so the root part rests on it and the whole body sits higher.
-local function destroySitPlatform()
-	local p = sitState.platform
-	sitState.platform = nil
-	if p then pcall(function() p:Destroy() end) end
-end
-local function updateSitPlatform(char, root, h)
-	local p = sitState.platform
-	if not p or not p.Parent then
-		p = Instance.new("Part")
-		p.Name = "ESSitPlatform"
-		p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch = true, true, false, false
-		p.Transparency = 1
-		p.Size = Vector3.new(5, 0.5, 5)
-		p.Parent = workspace
-		sitState.platform = p
-	end
-	local rp = RaycastParams.new()
-	rp.FilterType = Enum.RaycastFilterType.Exclude
-	rp.FilterDescendantsInstances = {char, p}
-	local hit = workspace:Raycast(root.Position, Vector3.new(0, -60, 0), rp)
-	if not hit then return end
-	-- the top may only be a hair above the root part's bottom, so a big height lifts you smoothly instead of flinging you
-	local rootBottom = root.Position.Y - root.Size.Y / 2
-	local top = math.max(hit.Position.Y, math.min(hit.Position.Y + h, rootBottom + 0.1))
-	p.CFrame = CFrame.new(root.Position.X, top - 0.25, root.Position.Z)
-end
-
-local function stopSitEmote(fade)
-	sitState.gen += 1
-	local tr = sitState.track
-	sitState.track = nil
-	if tr then pcall(function() tr:Stop(fade or 0.2) end) end
-	sitPhysicsOff()
-	destroySitPlatform()
-	if sitState.offsetOn then
-		sitState.offsetOn = false
-		if sitState.char and sitState.char.Parent then pcall(clearLift, sitState.char) end
-	end
-end
-
-local function startSitEmote()
-	local se = scriptSettings.sitEmote
-	if not scriptSettings.sitEnabled or type(se) ~= "table" or not se.Id then return end
-	local animator, hum = getCharacterAnimator()
-	if not animator or not hum or hum.RigType == Enum.HumanoidRigType.R6 then return end
-	stopSitEmote(0.1)
-	-- Sit Edit only works when sitting freely. On a seat / vehicle keep the default sit.
-	if hum.SeatPart then return end
-	local myGen = sitState.gen
-	sitState.char, sitState.hum = hum.Parent, hum
-	sitPhysicsOn(hum.Parent, hum)
-	task.spawn(function()
-		for attempt = 1, 2 do
-			local list
-			list = resolveTracks({Id = se.Id, Name = se.Name}, attempt)
-			preloadAnimations(list)
-			for _, anim in ipairs(list) do
-				local tr = loadAndPlay(animator, anim, true)
-				if myGen ~= sitState.gen or not hum.Sit or hum.SeatPart then
-					if tr then pcall(function() tr:Stop(0) end) end
-					return
-				end
-				if tr then
-					sitState.track = tr
-					sitState.offsetOn = true
-					return
-				end
-			end
-			clearAssetCache(se.Id)
-		end
-	end)
-end
-
--- keep the chosen sit height applied (the slider changes it live) and keep the humanoid seated
-local function sitFrame(doPlatform)
-	-- 1) sit height: while sitting and one of our emotes is playing
-	local char = lp.Character
-	local hum0 = char and char:FindFirstChildOfClass("Humanoid")
-	local et = emoteState.track
-	local playing = sitState.offsetOn or (et ~= nil and et.IsPlaying)
-	local off = math.clamp(scriptSettings.sitHeight or 0, SIT_HEIGHT_MIN, SIT_HEIGHT_MAX)
-	local root = hum0 and hum0.RootPart
-	if hum0 and root and hum0.Sit and playing then
-		if hum0.SeatPart then
-			-- on a seat / vehicle Sit Edit is off: go back to the default sit pose
-			destroySitPlatform()
-			if sitState.lifted then pcall(clearLift, sitState.lifted); sitState.lifted = nil end
-			if sitState.track or sitState.phys then stopSitEmote(0.2) end
-		else
-			-- no seat: stand the character on an invisible platform (raising only)
-			if sitState.lifted then pcall(clearLift, sitState.lifted); sitState.lifted = nil end
-			if off > 0.01 then
-				if doPlatform == true then updateSitPlatform(char, root, off) end
-			else
-				destroySitPlatform()
-			end
-		end
-	else
-		destroySitPlatform()
-		if sitState.lifted then
-			pcall(clearLift, sitState.lifted)
-			sitState.lifted = nil
-		end
-	end
-	-- 2) keep the humanoid seated while the sit emote is active
-	local hum = sitState.hum
-	if sitState.phys and hum and hum.Parent and hum.Sit and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Seated then
-		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Seated) end)
-	end
-end
-track(rs.Heartbeat:Connect(function() sitFrame(false) end))
-track(rs.Stepped:Connect(function() sitFrame(true) end)) -- right after the animator, before physics
-track(rs.RenderStepped:Connect(function() sitFrame(false) end))
-
--- re-evaluate right now (after changing the setting or the chosen emote)
-local function refreshSit()
-	local char = lp.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if hum and hum.Sit and not hum.SeatPart and scriptSettings.sitEnabled and type(scriptSettings.sitEmote) == "table" then
-		startSitEmote()
-	else
-		stopSitEmote(0.2)
-	end
-end
-
-local function hookSit(char)
-	task.spawn(function()
-		local hum = char:WaitForChild("Humanoid", 10)
-		if not hum then return end
-		track(hum.Seated:Connect(function(active, seat)
-			if active and not seat and not hum.SeatPart then startSitEmote() else stopSitEmote(0.2) end
-		end))
-		-- sat freely, then moved onto a seat / vehicle (or got off it while still sitting)
-		track(hum:GetPropertyChangedSignal("SeatPart"):Connect(function()
-			if hum.SeatPart then stopSitEmote(0.2) elseif hum.Sit then startSitEmote() end
-		end))
-		if hum.Sit and not hum.SeatPart then startSitEmote() end
-	end)
-end
-track(lp.CharacterAdded:Connect(function(char)
-	stopSitEmote(0)
-	hookSit(char)
-end))
-if lp.Character then hookSit(lp.Character) end
-
--- Chat "sit": when YOU send a message whose first word is "sit", your character sits down.
-local lastChatSit = 0
-local function chatSit(msg)
-	if type(msg) ~= "string" then return end
-	local w = msg:match("^%s*(%S+)")
-	if not w or w:gsub("[%p]+$", ""):lower() ~= "sit" then return end
-	if os.clock() - lastChatSit < 0.5 then return end -- Chatted + TextChatService can both fire
-	lastChatSit = os.clock()
-	local char = lp.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if hum and hum.Health > 0 and not hum.Sit then
-		pcall(function() hum.Sit = true end)
-	end
-end
-track(lp.Chatted:Connect(chatSit))
-pcall(function()
-	local tcs = game:GetService("TextChatService")
-	track(tcs.MessageReceived:Connect(function(m)
-		if m.TextSource and m.TextSource.UserId == lp.UserId then chatSit(m.Text) end
-	end))
-end)
-
 local uiOk, uiErr = pcall(function()
 
 local PAD, TOPH = s(12), s(50)
@@ -1396,17 +1572,17 @@ end)
 pcall(function() parentCandidates[#parentCandidates + 1] = game:GetService("CoreGui") end)
 
 pcall(function()
-	if playerGui and playerGui:FindFirstChild("EmoteStudioGui") then playerGui.EmoteStudioGui:Destroy() end
+	if playerGui and playerGui:FindFirstChild("StudioAnimStudio") then playerGui.StudioAnimStudio:Destroy() end
 	local cg = game:GetService("CoreGui")
-	if cg and cg:FindFirstChild("EmoteStudioGui") then cg.EmoteStudioGui:Destroy() end
+	if cg and cg:FindFirstChild("StudioAnimStudio") then cg.StudioAnimStudio:Destroy() end
 end)
 
 local g = Instance.new("ScreenGui")
-g.Name = "EmoteStudioGui"
+g.Name = "StudioAnimStudio"
 g.ResetOnSpawn = false
 g.IgnoreGuiInset = true
 g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-g.DisplayOrder = 998
+g.DisplayOrder = 999
 
 local parented = false
 for _, p in ipairs(parentCandidates) do
@@ -1421,7 +1597,7 @@ local mf = new("Frame", {
 	Name = "Main",
 	Size = UDim2.fromOffset(W, H),
 	AnchorPoint = Vector2.new(0.5, 0.5),
-	Position = UDim2.new(0.5, s(24), 0.5, s(24)),
+	Position = UDim2.fromScale(0.5, 0.5),
 	BackgroundColor3 = C.bg,
 	BackgroundTransparency = 0.15,
 	BorderSizePixel = 0,
@@ -1438,9 +1614,9 @@ local topLine = new("Frame", {Size = UDim2.new(1, 0, 0, s(2)), BackgroundColor3 
 local top = new("Frame", {Name = "Top", Size = UDim2.new(1, 0, 0, TOPH), BackgroundTransparency = 1, Active = true}, mf)
 local logo = new("Frame", {Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(0, PAD, 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = C.surfaceHi, BackgroundTransparency = 0.1, BorderSizePixel = 0}, top)
 corner(logo, s(9))
-new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "E", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text}, logo)
-new("TextLabel", {Position = UDim2.fromOffset(PAD + s(42), s(8)), Size = UDim2.fromOffset(s(170), s(20)), BackgroundTransparency = 1, Text = "Emote Studio", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left}, top)
-new("TextLabel", {Position = UDim2.fromOffset(PAD + s(42), s(28)), Size = UDim2.fromOffset(s(170), s(16)), BackgroundTransparency = 1, Text = "FE Emotes   v2.4", Font = Enum.Font.Gotham, TextSize = s(13), TextColor3 = C.textMuted, TextXAlignment = Enum.TextXAlignment.Left}, top)
+new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "A", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text}, logo)
+new("TextLabel", {Position = UDim2.fromOffset(PAD + s(42), s(8)), Size = UDim2.fromOffset(s(170), s(20)), BackgroundTransparency = 1, Text = "Animation Studio", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left}, top)
+new("TextLabel", {Position = UDim2.fromOffset(PAD + s(42), s(28)), Size = UDim2.fromOffset(s(170), s(16)), BackgroundTransparency = 1, Text = "FE UGC bundles   v1.2.2", Font = Enum.Font.Gotham, TextSize = s(13), TextColor3 = C.textMuted, TextXAlignment = Enum.TextXAlignment.Left}, top)
 
 local seg = new("Frame", {Position = UDim2.fromOffset(PAD + s(212), math.floor((TOPH - s(34)) / 2)), Size = UDim2.fromOffset(s(300), s(34)), BackgroundColor3 = C.surface, BackgroundTransparency = 0.2, BorderSizePixel = 0}, top)
 corner(seg, s(10))
@@ -1449,7 +1625,7 @@ corner(tabIndicator, s(8))
 local tabDiscover = mkBtn(seg, {Text = "Discover", Size = UDim2.fromScale(1 / 4, 1), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.text)
 local tabSaved = mkBtn(seg, {Text = "Saved", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(1 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
 local tabRecent = mkBtn(seg, {Text = "Recent", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(2 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
-local tabSit = mkBtn(seg, {Text = "Sit Edit", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(3 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
+local tabPresets = mkBtn(seg, {Text = "Presets", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(3 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
 
 local closeBtn = mkBtn(top, {Text = "×", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(30), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(20)}, C.surface, 0.2, C.textDim)
 corner(closeBtn, s(8))
@@ -1465,7 +1641,7 @@ corner(sbBox, s(10))
 stroke(sbBox, C.stroke, 1, 0.55)
 local sb = new("TextBox", {
 	Size = UDim2.new(1, -s(44), 1, 0), Position = UDim2.fromOffset(s(14), 0), BackgroundTransparency = 1, Text = "",
-	PlaceholderText = "Search emotes…  try dance sort:mostfavorited",
+	PlaceholderText = "Search…  try sort:price_high_to_low price_max:500",
 	ClearTextOnFocus = false, Font = Enum.Font.Gotham, TextSize = s(15),
 	TextColor3 = C.text, PlaceholderColor3 = C.textMuted, TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true,
 }, sbBox)
@@ -1544,11 +1720,14 @@ local HELP_TEXT = table.concat({
 	'<font color="#B0B0B2">is:</font> favorite  free  paid  offsale',
 	'<font color="#B0B0B2">Recent tab:</font> same filters except is:favorite',
 	'',
-	'<b>Playing emotes</b>',
-	'Click a card to preview the emote, then press <b>Play Emote</b> (or the Play button on the card). Press <b>Stop</b> to end it. Emotes also stop when you move or jump. Loop and the stop-on-move behaviour can be changed in the ⚙ settings. The emote speed is on the preview: tap the number to type a speed, or use − and +.',
+	'<b>Advance Animation Edit — Idle 1 / Idle 2</b>',
+	'Idle 1 and Idle 2 are enabled by default. Turn one off to keep looping only the other idle animation. Turn both off to suppress idle animation and leave the character in its current pose. These settings appear only while Advance Animation Edit is ON.',
+	'',
+	'<b>Presets tab</b>',
+	'<font color="#B0B0B2">sort:</font> newest  oldest  name   (search filters by name)',
 	'',
 	'<font color="#B0B0B2">Tab</font>  autocomplete the highlighted suggestion',
-	'Example:  <i>dance sort:mostfavorited price:free</i>',
+	'Example:  <i>zombie sort:price_high_to_low price_max:300</i>',
 }, "\n")
 local helpText = new("TextLabel", {
 	Position = UDim2.fromOffset(s(14), s(12)), Size = UDim2.new(1, -s(28), 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
@@ -1567,7 +1746,7 @@ local function addSettingLabel(text, y)
     return lbl
 end
 
-local function createSlider(parent, label, minVal, maxVal, currentVal, yPos, callback, step)
+local function createSlider(parent, label, minVal, maxVal, currentVal, yPos, callback)
     local row = new("Frame", {Position = UDim2.fromOffset(0, yPos), Size = UDim2.new(1, 0, 0, s(40)), BackgroundTransparency = 1, ZIndex = 22}, parent)
     if label ~= "" then
         new("TextLabel", {Size = UDim2.new(1, 0, 0, s(20)), BackgroundTransparency = 1, Text = label, Font = Enum.Font.Gotham, TextSize = s(14), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 22}, row)
@@ -1594,266 +1773,154 @@ local function createSlider(parent, label, minVal, maxVal, currentVal, yPos, cal
             local posX = math.clamp(input.Position.X - bg.AbsolutePosition.X, 0, bg.AbsoluteSize.X)
             local p = posX / bg.AbsoluteSize.X
             local val = minVal + p * (maxVal - minVal)
-            if step then
-                val = math.clamp(math.floor(val / step + 0.5) * step, minVal, maxVal)
-                p = (val - minVal) / (maxVal - minVal)
-            end
             fill.Size = UDim2.new(p, 0, 1, 0)
             knob.Position = UDim2.new(p, 0, 0.5, 0)
             valLbl.Text = string.format("x%.2f", val)
             callback(val)
         end
     end))
-    -- set the slider from code (the +/- buttons) without firing the callback
-    local function setValue(val)
-        val = math.clamp(val, minVal, maxVal)
-        local p = (val - minVal) / (maxVal - minVal)
-        fill.Size = UDim2.new(p, 0, 1, 0)
-        knob.Position = UDim2.new(p, 0, 0.5, 0)
-        valLbl.Text = string.format("x%.2f", val)
-    end
-    return row, setValue
+    return row
 end
+
+addSettingLabel("Restore Last Pack on Launch", s(10))
+local restoreToggle = mkBtn(setScroll, {Text = scriptSettings.restoreLastPack and "ON" or "OFF", Size = UDim2.fromOffset(s(50), s(25)), Position = UDim2.fromOffset(0, s(40)), TextSize = s(14), ZIndex = 22}, scriptSettings.restoreLastPack and C.accent2 or C.surface, 0, scriptSettings.restoreLastPack and Color3.new(0,0,0) or C.textDim)
+corner(restoreToggle, s(6))
+restoreToggle.MouseButton1Click:Connect(function()
+    scriptSettings.restoreLastPack = not scriptSettings.restoreLastPack
+    restoreToggle.Text = scriptSettings.restoreLastPack and "ON" or "OFF"
+    setBtn(restoreToggle, scriptSettings.restoreLastPack and C.accent2 or C.surface, 0, scriptSettings.restoreLastPack and Color3.new(0,0,0) or C.textDim)
+    saveSettings()
+end)
+
+addSettingLabel("Force Animation (Ignore Tools)", s(85))
+;(function()
+local forceToggle = mkBtn(setScroll, {Text = scriptSettings.forceAnimation and "ON" or "OFF", Size = UDim2.fromOffset(s(50), s(25)), Position = UDim2.fromOffset(0, s(115)), TextSize = s(14), ZIndex = 22}, scriptSettings.forceAnimation and C.accent2 or C.surface, 0, scriptSettings.forceAnimation and Color3.new(0,0,0) or C.textDim)
+corner(forceToggle, s(6))
+forceToggle.MouseButton1Click:Connect(function()
+    scriptSettings.forceAnimation = not scriptSettings.forceAnimation
+    forceToggle.Text = scriptSettings.forceAnimation and "ON" or "OFF"
+    setBtn(forceToggle, scriptSettings.forceAnimation and C.accent2 or C.surface, 0, scriptSettings.forceAnimation and Color3.new(0,0,0) or C.textDim)
+    saveSettings()
+end)
+
+addSettingLabel("Advance Animation Edit", s(155))
+local editToggle = mkBtn(setScroll, {Text = scriptSettings.advanceAnimationEdit and "ON" or "OFF", Size = UDim2.fromOffset(s(50), s(25)), Position = UDim2.fromOffset(0, s(180)), TextSize = s(14), ZIndex = 22}, scriptSettings.advanceAnimationEdit and C.accent2 or C.surface, 0, scriptSettings.advanceAnimationEdit and Color3.new(0,0,0) or C.textDim)
+corner(editToggle, s(6))
 
 local helpOpen, settingsOpen = false, false
-local onSpeedChanged
-local logOpen = false
-local mailBtn = mkBtn(top, {Text = "✉", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(138), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(17)}, C.surface, 0.2, C.textDim)
-corner(mailBtn, s(8))
-local logPanel = new("Frame", {Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.overlay, BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ClipsDescendants = true, ZIndex = 20}, left)
-corner(logPanel, s(12)); stroke(logPanel, C.stroke, 1, 0.2)
-local logScroll = new("ScrollingFrame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = s(3), ScrollBarImageColor3 = C.surfaceHi, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 21}, logPanel)
-pad(logScroll, s(14), s(14), s(10), s(10))
-local LOG_TEXT = table.concat({
-	'<b>What\'s new</b>',
-	'',
-	'<b>v2.4</b>',
-	'•  <b>Sit Edit only works when sitting freely.</b> If you sit on a seat or a vehicle, your character goes back to the default sit pose (no emote, no sit height).',
-	'•  Added a note about this in the Sit Edit tab.',
-	'•  <b>Emote speed moved to the preview</b> (above Play Emote and Stop). The slider is gone: tap the number to type any speed, or use − and + (steps of 0.1, hold to repeat). The range is now <b>x0 to x50</b>, and x0 freezes (pauses) the emote.',
-	'•  Fixed: the speed now also applies to the emote on your character (and the sit emote), not only to the preview. It retimes every emote track that is really playing, the same way ATv1 retimes its animations.',
-	'•  <b>Chat to sit.</b> Send a message that starts with the word <b>sit</b> and your character sits down. Only the first word counts.',
-	'•  The update log now opens by itself when the script starts.',
-	'',
-	'<b>v2.3</b>',
-	'•  <b>Sit Edit: no more falling over.</b> While your sit emote plays, game physics can no longer knock your character down (limbs don\'t collide, lighter body, fall/ragdoll states off).',
-	'•  <b>Sit height slider.</b> Raise or lower the sit animation. Tap the value to reset it.',
-	'',
-	'<b>v2.2</b>',
-	'•  <b>New tab: Sit Edit.</b> Pick any emote and your character will do it whenever it sits down, instead of the normal sit pose. Choose an emote, press <b>Set as Sit Emote</b>, then sit.',
-	'•  The logo now says E.',
-	'',
-	'<b>v2.1</b>',
-	'•  <b>Resize the window</b> – drag the little corner at the bottom right to make it bigger or smaller. It remembers your size.',
-	'•  <b>✕ now fully closes the script.</b> Want to just hide it? Use <b>–</b> (or press Right Ctrl).',
-	'•  Emote previews show your full outfit again.',
-	'•  Switching pages is smoother.',
-	'•  Works side by side with Animation Studio. They no longer get in each other\'s way.',
-	'',
-	'<b>v2.0</b>',
-	'•  Brand new! Search the catalog for emotes, preview them, and play them on your character.',
-	'•  Press <b>Play Emote</b> to start and <b>Stop</b> to end.',
-	'•  Emotes stop when you walk or jump, like real ones. You can turn this off in ⚙.',
-	'•  <b>Loop</b> is in ⚙ settings. <b>Speed</b> is now on the preview.',
-	'•  <b>Saved</b> keeps your favorites. <b>Recent</b> shows what you played lately.',
-	'',
-	'<font color="#9AA1B8">Tip: tap ? to learn how to search.</font>',
-}, "\n")
-local logText = new("TextLabel", {
-	Position = UDim2.fromOffset(s(14), s(12)), Size = UDim2.new(1, -s(28), 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
-	RichText = true, Text = LOG_TEXT, TextWrapped = true, Font = Enum.Font.Gotham, TextSize = s(15), TextColor3 = C.text, TextTransparency = 1,
-	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 22,
-}, logScroll)
-local function setLogOpen(v)
-	logOpen = v
-	if v then
-		helpOpen, settingsOpen = false, false
-		helpPanel.Visible, settingsPanel.Visible = false, false
-		logPanel.Visible = true
-		tw(logPanel, 0.2, {BackgroundTransparency = 0.15})
-		tw(logText, 0.22, {TextTransparency = 0})
-		setBtn(mailBtn, C.surfaceHi, 0.1, C.text)
-		setBtn(helpBtn, C.surface, 0.25, C.textDim)
-		setBtn(settingsBtn, C.surface, 0.2, C.textDim)
-	else
-		tw(logPanel, 0.18, {BackgroundTransparency = 1})
-		tw(logText, 0.18, {TextTransparency = 1})
-		task.delay(0.2, function()
-			if not logOpen then logPanel.Visible = false end
-		end)
-		setBtn(mailBtn, C.surface, 0.2, C.textDim)
-	end
+local logOpen, setLogOpen = false, nil -- update log (built further down)
+local idleSlotsLabel = addSettingLabel("Idle Animation Slots", s(205))
+local idle1Toggle = mkBtn(setScroll, {Text = "Idle 1: " .. (scriptSettings.idle1Enabled and "ON" or "OFF"), Size = UDim2.fromOffset(s(90), s(27)), Position = UDim2.fromOffset(0, s(230)), TextSize = s(12), Visible = scriptSettings.advanceAnimationEdit, ZIndex = 22}, scriptSettings.idle1Enabled and C.accent2 or C.surface, 0, scriptSettings.idle1Enabled and Color3.new(0,0,0) or C.textDim)
+corner(idle1Toggle, s(6))
+local idle2Toggle = mkBtn(setScroll, {Text = "Idle 2: " .. (scriptSettings.idle2Enabled and "ON" or "OFF"), Size = UDim2.fromOffset(s(90), s(27)), Position = UDim2.fromOffset(s(98), s(230)), TextSize = s(12), Visible = scriptSettings.advanceAnimationEdit, ZIndex = 22}, scriptSettings.idle2Enabled and C.accent2 or C.surface, 0, scriptSettings.idle2Enabled and Color3.new(0,0,0) or C.textDim)
+corner(idle2Toggle, s(6))
+local idleGuideBtn = mkBtn(setScroll, {Text = "?", Size = UDim2.fromOffset(s(26), s(26)), Position = UDim2.fromOffset(s(195), s(230)), TextSize = s(14), Visible = scriptSettings.advanceAnimationEdit, ZIndex = 22}, C.surface, 0.2, C.textDim)
+corner(idleGuideBtn, s(6))
+local function refreshIdleToggles()
+    idle1Toggle.Text = "Idle 1: " .. (scriptSettings.idle1Enabled and "ON" or "OFF")
+    idle2Toggle.Text = "Idle 2: " .. (scriptSettings.idle2Enabled and "ON" or "OFF")
+    setBtn(idle1Toggle, scriptSettings.idle1Enabled and C.accent2 or C.surface, 0, scriptSettings.idle1Enabled and Color3.new(0,0,0) or C.textDim)
+    setBtn(idle2Toggle, scriptSettings.idle2Enabled and C.accent2 or C.surface, 0, scriptSettings.idle2Enabled and Color3.new(0,0,0) or C.textDim)
+    idleSlotsLabel.Visible = scriptSettings.advanceAnimationEdit
+    idle1Toggle.Visible = scriptSettings.advanceAnimationEdit
+    idle2Toggle.Visible = scriptSettings.advanceAnimationEdit
+    idleGuideBtn.Visible = scriptSettings.advanceAnimationEdit
 end
-mailBtn.MouseButton1Click:Connect(function() setLogOpen(not logOpen) end)
-
-local sitPanel = new("Frame", {
-	Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.panel, BackgroundTransparency = 0.55,
-	BorderSizePixel = 0, Visible = false, ClipsDescendants = true, ZIndex = 2,
-}, left)
-corner(sitPanel, s(12)); stroke(sitPanel, C.stroke, 1, 0.7)
-local SP = s(14)
-new("TextLabel", {
-	Position = UDim2.fromOffset(SP, s(8)), Size = UDim2.fromOffset(LW - SP * 2, s(22)), BackgroundTransparency = 1, Text = "Sit Edit",
-	Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
-}, sitPanel)
-new("TextLabel", {
-	Position = UDim2.fromOffset(SP, s(28)), Size = UDim2.fromOffset(LW - SP * 2, s(30)), BackgroundTransparency = 1,
-	Text = "Play an emote instead of the normal sit pose. Pick one, press \"Set as Sit Emote\", then adjust the sit height below.",
-	Font = Enum.Font.Gotham, TextSize = s(12), TextColor3 = C.textDim, TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
-}, sitPanel)
-local sitCurrent = new("TextLabel", {
-	Position = UDim2.fromOffset(SP, s(60)), Size = UDim2.fromOffset(LW - SP * 2, s(18)), BackgroundTransparency = 1, Text = "",
-	Font = Enum.Font.GothamBold, TextSize = s(13), TextColor3 = C.text, TextTruncate = Enum.TextTruncate.AtEnd,
-	TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
-}, sitPanel)
-new("TextLabel", {
-	Position = UDim2.fromOffset(SP, s(82)), Size = UDim2.fromOffset(LW - SP * 2 - s(60), s(26)), BackgroundTransparency = 1, Text = "Use emote when sitting",
-	Font = Enum.Font.Gotham, TextSize = s(14), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
-}, sitPanel)
-local sitToggle = mkBtn(sitPanel, {Text = "ON", Size = UDim2.fromOffset(s(50), s(26)), Position = UDim2.fromOffset(LW - SP - s(50), s(82)), TextSize = s(14), ZIndex = 3}, C.accent2, 0, Color3.new(0, 0, 0))
-corner(sitToggle, s(6))
-
-local onSitHeightChanged, onSitPreview -- assigned further down (they need the preview viewport)
-do
--- Sit height slider (raises / lowers the sit animation)
-local sitHeightLbl = new("TextLabel", {
-	Position = UDim2.fromOffset(SP, s(112)), Size = UDim2.fromOffset(LW - SP * 2 - s(80), s(18)), BackgroundTransparency = 1,
-	Text = "Sit height  (+ raises, tap value to reset)", Font = Enum.Font.Gotham, TextSize = s(13), TextColor3 = C.textDim,
-	TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
-}, sitPanel)
-local sitHeightVal = mkBtn(sitPanel, {Text = "0.00", Size = UDim2.fromOffset(s(66), s(22)), Position = UDim2.fromOffset(LW - SP - s(66), s(110)), TextSize = s(13), ZIndex = 3}, C.surface, 0.25, C.text)
-corner(sitHeightVal, s(6))
-local sitMinus = mkBtn(sitPanel, {Text = "−", Size = UDim2.fromOffset(s(28), s(24)), Position = UDim2.fromOffset(SP, s(133)), TextSize = s(16), ZIndex = 3}, C.surfaceHi, 0.2, C.text)
-corner(sitMinus, s(6))
-local sitPlus = mkBtn(sitPanel, {Text = "+", Size = UDim2.fromOffset(s(28), s(24)), Position = UDim2.fromOffset(LW - SP - s(28), s(133)), TextSize = s(16), ZIndex = 3}, C.surfaceHi, 0.2, C.text)
-corner(sitPlus, s(6))
-local sitSliderHit = new("Frame", {
-	Position = UDim2.fromOffset(SP + s(36), s(134)), Size = UDim2.fromOffset(LW - SP * 2 - s(72), s(22)), BackgroundTransparency = 1, Active = true, ZIndex = 3,
-}, sitPanel)
-local sitSliderBar = new("Frame", {
-	AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(1, 0, 0, s(8)),
-	BackgroundColor3 = C.surfaceHi, BorderSizePixel = 0, ZIndex = 3,
-}, sitSliderHit)
-round(sitSliderBar)
-new("Frame", { -- zero mark
-	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(-SIT_HEIGHT_MIN / (SIT_HEIGHT_MAX - SIT_HEIGHT_MIN), 0, 0.5, 0),
-	Size = UDim2.fromOffset(s(2), s(14)), BackgroundColor3 = C.textMuted, BorderSizePixel = 0, ZIndex = 4,
-}, sitSliderHit)
-local sitSliderKnob = new("Frame", {
-	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.fromOffset(s(16), s(16)),
-	BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 5,
-}, sitSliderHit)
-round(sitSliderKnob)
-
-local function setSitHeightUI()
-	local h = scriptSettings.sitHeight or 0
-	local p = (h - SIT_HEIGHT_MIN) / (SIT_HEIGHT_MAX - SIT_HEIGHT_MIN)
-	sitSliderKnob.Position = UDim2.new(math.clamp(p, 0, 1), 0, 0.5, 0)
-	sitHeightVal.Text = string.format("%+.2f", h)
+local function applyIdleSettingsToCurrent()
+    saveSettings()
+    if lp.Character then applyIdleSettings(lp.Character, false) end
 end
-local sitDragging = false
-local function sitApply(h)
-	h = math.clamp(math.floor(h / 0.05 + 0.5) * 0.05, SIT_HEIGHT_MIN, SIT_HEIGHT_MAX)
-	if math.abs(h) < 0.025 then h = 0 end
-	scriptSettings.sitHeight = h
-	setSitHeightUI()
-	if onSitHeightChanged then onSitHeightChanged() end
-end
-local function sitSliderSet(x)
-	local w = math.max(sitSliderHit.AbsoluteSize.X, 1)
-	local p = math.clamp((x - sitSliderHit.AbsolutePosition.X) / w, 0, 1)
-	sitApply(SIT_HEIGHT_MIN + p * (SIT_HEIGHT_MAX - SIT_HEIGHT_MIN))
-end
-sitMinus.MouseButton1Click:Connect(function() sitApply((scriptSettings.sitHeight or 0) - 0.1); saveSettings() end)
-sitPlus.MouseButton1Click:Connect(function() sitApply((scriptSettings.sitHeight or 0) + 0.1); saveSettings() end)
-local function isPress(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
-sitSliderHit.InputBegan:Connect(function(i)
-	if isPress(i) then sitDragging = true; sitSliderSet(i.Position.X) end
+idle1Toggle.MouseButton1Click:Connect(function()
+    scriptSettings.idle1Enabled = not scriptSettings.idle1Enabled
+    refreshIdleToggles()
+    applyIdleSettingsToCurrent()
 end)
-track(uis.InputChanged:Connect(function(i)
-	if sitDragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-		sitSliderSet(i.Position.X)
-	end
-end))
-track(uis.InputEnded:Connect(function(i)
-	if sitDragging and isPress(i) then sitDragging = false; saveSettings() end
-end))
-sitHeightVal.MouseButton1Click:Connect(function()
-	scriptSettings.sitHeight = 0
-	saveSettings()
-	setSitHeightUI()
-	if onSitHeightChanged then onSitHeightChanged() end
+idle2Toggle.MouseButton1Click:Connect(function()
+    scriptSettings.idle2Enabled = not scriptSettings.idle2Enabled
+    refreshIdleToggles()
+    applyIdleSettingsToCurrent()
 end)
-setSitHeightUI()
+idleGuideBtn.MouseButton1Click:Connect(function()
+    if logOpen and setLogOpen then setLogOpen(false) end
+    settingsOpen = false
+    helpOpen = true
+    settingsPanel.Visible = false
+    helpPanel.Visible = true
+    tw(helpPanel, 0.2, {BackgroundTransparency = 0.15})
+    tw(helpText, 0.22, {TextTransparency = 0})
+    setBtn(helpBtn, C.surfaceHi, 0.1, C.text)
+    setBtn(settingsBtn, C.surface, 0.2, C.textDim)
+end)
+refreshIdleToggles()
+
+local syncLabel = addSettingLabel("Sync Speed", s(265))
+local syncToggle = mkBtn(setScroll, {Text = scriptSettings.syncAnimation and "ON" or "OFF", Size = UDim2.fromOffset(s(50), s(25)), Position = UDim2.fromOffset(0, s(290)), TextSize = s(14), ZIndex = 22}, scriptSettings.syncAnimation and C.accent2 or C.surface, 0, scriptSettings.syncAnimation and Color3.new(0,0,0) or C.textDim)
+corner(syncToggle, s(6))
+
+local globalSpeedLabel = addSettingLabel("Global Speed", s(315))
+local globalSpeedSlider = createSlider(setScroll, "", 0.25, 5, scriptSettings.globalSpeed, s(330), function(val)
+    scriptSettings.globalSpeed = val
+    saveSettings()
+    applyCurrentCharacterSpeeds()
+end)
+
+local advSpeedLabel = addSettingLabel("Advance Speed", s(380))
+local advToggle = mkBtn(setScroll, {Text = scriptSettings.advanceSpeed and "ON" or "OFF", Size = UDim2.fromOffset(s(50), s(25)), Position = UDim2.fromOffset(0, s(405)), TextSize = s(14), ZIndex = 22}, scriptSettings.advanceSpeed and C.accent2 or C.surface, 0, scriptSettings.advanceSpeed and Color3.new(0,0,0) or C.textDim)
+corner(advToggle, s(6))
+
+local customSpeedRows = {}
+local customSpeedsY = s(440)
+local function createCustomSliders()
+    for _, row in ipairs(customSpeedRows) do row:Destroy() end
+    table.clear(customSpeedRows)
+    customSpeedsY = s(440)
+    if scriptSettings.advanceSpeed then
+        local speedOrder = {"idle1animation", "idle2animation", "walkanimation", "runanimation", "jumpanimation", "fallanimation", "climbanimation", "swimidleanimation", "swimanimation"}
+        for _, slot in ipairs(speedOrder) do
+            local currentVal = scriptSettings.customSpeeds[slot] or 1
+            local row = createSlider(setScroll, shortNames[slot] .. " Speed", 0.25, 5, currentVal, customSpeedsY, function(val)
+                scriptSettings.customSpeeds[slot] = val
+                saveSettings()
+                applyCurrentCharacterSpeeds()
+            end)
+            customSpeedRows[#customSpeedRows + 1] = row
+            customSpeedsY += s(45)
+        end
+    end
 end
 
-local sitHalf = math.floor((LW - SP * 2 - s(10)) / 2)
-local sitTestBtn = mkBtn(sitPanel, {Text = "▶ Preview", Size = UDim2.fromOffset(sitHalf, s(30)), Position = UDim2.fromOffset(SP, s(164)), TextSize = s(14), ZIndex = 3}, C.surfaceHi, 0.15, C.text)
-corner(sitTestBtn, s(9))
-local sitClearBtn = mkBtn(sitPanel, {Text = "Clear", Size = UDim2.fromOffset(sitHalf, s(30)), Position = UDim2.fromOffset(SP + sitHalf + s(10), s(164)), TextSize = s(14), ZIndex = 3}, Color3.fromRGB(160, 80, 80), 0.2, WHITE)
-corner(sitClearBtn, s(9))
-new("TextLabel", {
-	Position = UDim2.fromOffset(SP, s(198)), Size = UDim2.fromOffset(LW - SP * 2, s(24)), BackgroundTransparency = 1,
-	Text = "Note: Sit Edit only works when you sit freely. On a seat or vehicle, the default sit is used instead.",
-	Font = Enum.Font.Gotham, TextSize = s(11), TextColor3 = C.textMuted, TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
-}, sitPanel)
-
-local function refreshSitPanel()
-	local se = scriptSettings.sitEmote
-	local has = type(se) == "table" and se.Id ~= nil
-	sitCurrent.Text = has and ("Current: " .. tostring(se.Name) .. "  (ID " .. tostring(se.Id) .. ")") or "Current: none selected"
-	local on = scriptSettings.sitEnabled and true or false
-	sitToggle.Text = on and "ON" or "OFF"
-	setBtn(sitToggle, on and C.accent2 or C.surface, 0, on and Color3.new(0, 0, 0) or C.textDim)
-	setBtn(sitTestBtn, C.surfaceHi, has and 0.15 or 0.55, has and C.text or C.textMuted)
-	setBtn(sitClearBtn, Color3.fromRGB(160, 80, 80), has and 0.2 or 0.6, has and WHITE or C.textMuted)
-end
-sitToggle.MouseButton1Click:Connect(function()
-	scriptSettings.sitEnabled = not scriptSettings.sitEnabled
-	saveSettings()
-	refreshSitPanel()
-	refreshSit()
-end)
-sitTestBtn.MouseButton1Click:Connect(function()
-	local se = scriptSettings.sitEmote
-	if type(se) ~= "table" or not se.Id then toast("Pick a sit emote first", "bad"); return end
-	if onSitPreview then onSitPreview(se) end -- show it in the preview
-	playEmoteById(se.Id, se.Name)
-end)
-sitClearBtn.MouseButton1Click:Connect(function()
-	if type(scriptSettings.sitEmote) ~= "table" then return end
-	scriptSettings.sitEmote = nil
-	saveSettings()
-	refreshSitPanel()
-	refreshSit()
-	if onSitHeightChanged then onSitHeightChanged() end
-	toast("Sit emote cleared")
-end)
-refreshSitPanel()
-
-local function mkToggle(labelText, y, key, onChange)
-	addSettingLabel(labelText, y)
-	local on = scriptSettings[key] and true or false
-	local b = mkBtn(setScroll, {Text = on and "ON" or "OFF", Size = UDim2.fromOffset(s(50), s(25)), Position = UDim2.fromOffset(0, y + s(30)), TextSize = s(14), ZIndex = 22}, on and C.accent2 or C.surface, 0, on and Color3.new(0, 0, 0) or C.textDim)
-	corner(b, s(6))
-	b.MouseButton1Click:Connect(function()
-		scriptSettings[key] = not scriptSettings[key]
-		local v = scriptSettings[key] and true or false
-		b.Text = v and "ON" or "OFF"
-		setBtn(b, v and C.accent2 or C.surface, 0, v and Color3.new(0, 0, 0) or C.textDim)
-		saveSettings()
-		if onChange then onChange(v) end
-	end)
-	return b
+local function refreshSpeedControls()
+    local showSpeedControls = not scriptSettings.syncAnimation
+    globalSpeedLabel.Visible = showSpeedControls
+    globalSpeedSlider.Visible = showSpeedControls
+    advSpeedLabel.Visible = showSpeedControls
+    advToggle.Visible = showSpeedControls
+    for _, row in ipairs(customSpeedRows) do
+        row.Visible = showSpeedControls
+    end
 end
 
-mkToggle("Loop Emote", s(10), "loopEmote", function(v)
-	local tr = emoteState.track
-	if tr then pcall(function() tr.Looped = v end) end
+syncToggle.MouseButton1Click:Connect(function()
+    scriptSettings.syncAnimation = not scriptSettings.syncAnimation
+    syncToggle.Text = scriptSettings.syncAnimation and "ON" or "OFF"
+    setBtn(syncToggle, scriptSettings.syncAnimation and C.accent2 or C.surface, 0, scriptSettings.syncAnimation and Color3.new(0,0,0) or C.textDim)
+    saveSettings()
+    refreshSpeedControls()
+    applyCurrentCharacterSpeeds()
 end)
-mkToggle("Stop When Moving / Jumping", s(85), "stopOnMove")
+
+createCustomSliders()
+refreshSpeedControls()
+
+advToggle.MouseButton1Click:Connect(function()
+    scriptSettings.advanceSpeed = not scriptSettings.advanceSpeed
+    advToggle.Text = scriptSettings.advanceSpeed and "ON" or "OFF"
+    setBtn(advToggle, scriptSettings.advanceSpeed and C.accent2 or C.surface, 0, scriptSettings.advanceSpeed and Color3.new(0,0,0) or C.textDim)
+    saveSettings()
+    createCustomSliders()
+    refreshSpeedControls()
+    applyCurrentCharacterSpeeds()
+end)
 
 local footer = new("Frame", {Position = UDim2.fromOffset(0, BODY_H - FOOT_H), Size = UDim2.fromOffset(LW, FOOT_H), BackgroundTransparency = 1}, left)
 local prevBtn = mkBtn(footer, {Text = "← Back", Size = UDim2.fromOffset(s(90), FOOT_H), TextSize = s(14)}, C.surfaceHi, 0.6, C.textMuted)
@@ -1866,130 +1933,76 @@ local rightP = new("Frame", {Position = UDim2.fromOffset(PAD + LW + GAP, TOPH), 
 corner(rightP, s(14)); stroke(rightP, C.stroke, 1, 0.6)
 local IP = s(10)
 local innerW = RW - IP * 2
-local VPH = s(190)
+local VPH = s(140)
 
 local masterViewport = new("ViewportFrame", {
 	Position = UDim2.fromOffset(IP, IP), Size = UDim2.fromOffset(innerW, VPH), BackgroundColor3 = C.overlay, BackgroundTransparency = 0.15, BorderSizePixel = 0,
 	Ambient = Color3.fromRGB(160, 160, 165), LightColor = WHITE, LightDirection = Vector3.new(-1, -1.5, -1), ClipsDescendants = true,
 }, rightP)
 corner(masterViewport, s(12)); stroke(masterViewport, C.stroke, 1, 0.5)
-local hintLabel = new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "Select an emote\nto preview it here", Font = Enum.Font.GothamSemibold, TextSize = s(15), TextColor3 = C.textMuted, ZIndex = 3}, masterViewport)
+local hintLabel = new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "Select a bundle\nto preview it here", Font = Enum.Font.GothamSemibold, TextSize = s(15), TextColor3 = C.textMuted, ZIndex = 3}, masterViewport)
 local previewShimmer = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.surfaceHi, BackgroundTransparency = 0.5, BorderSizePixel = 0, Visible = false, ZIndex = 5}, masterViewport)
 corner(previewShimmer, s(12)); applyShimmer(previewShimmer, C.overlay, C.surface)
 local masterBadge = mkBadge(masterViewport, {Position = UDim2.fromOffset(s(10), s(10)), ZIndex = 6, Visible = false})
 local statusChip = new("TextLabel", {
 	Position = UDim2.fromOffset(s(10), VPH - s(34)), Size = UDim2.fromOffset(0, s(24)), AutomaticSize = Enum.AutomaticSize.X,
-	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.3, BorderSizePixel = 0, Text = "NO EMOTE", Font = Enum.Font.GothamBold, TextSize = s(13), TextColor3 = C.textMuted, ZIndex = 6,
+	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.3, BorderSizePixel = 0, Text = "NO BUNDLE", Font = Enum.Font.GothamBold, TextSize = s(13), TextColor3 = C.textMuted, ZIndex = 6,
 }, masterViewport)
 round(statusChip); pad(statusChip, s(12), s(12))
 
--- Emote speed: [-]  x1.00 (tap to type)  [+]   range x0 (pause) to x50
-local SPEED_MAX = 50
-local SPEED_STEP = 0.1
-local speedBox
-local function fmtSpeed(v) return string.format("x%.2f", v) end
--- Like ATv1: don't trust one stored track, look at every track that is really playing on
--- the character and retime ours (the emote, the sit emote, any other "ESEmote" track).
-local function applyEmoteSpeeds()
-	local want = scriptSettings.emoteSpeed or 1
-	local function setSpeed(tr)
-		if not tr then return end
-		local ok, playing, cur = pcall(function() return tr.IsPlaying, tr.Speed end)
-		if ok and playing and type(cur) == "number" and math.abs(cur - want) > 0.001 then
-			pcall(function() tr:AdjustSpeed(want) end)
-		end
-	end
-	setSpeed(emoteState.track)
-	setSpeed(sitState.track)
-	local char = lp.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	local animator = hum and hum:FindFirstChildOfClass("Animator")
-	if animator then
-		local ok, list = pcall(function() return animator:GetPlayingAnimationTracks() end)
-		if ok and list then
-			for _, tr in ipairs(list) do
-				local a = tr.Animation
-				if a and a.Name == "ESEmote" then setSpeed(tr) end
-			end
-		end
-	end
-end
-track(rs.Heartbeat:Connect(applyEmoteSpeeds))
-track(rs.RenderStepped:Connect(applyEmoteSpeeds))
-local function applySpeed(val)
-	val = math.clamp(tonumber(val) or 1, 0, SPEED_MAX)
-	val = math.floor(val * 100 + 0.5) / 100
-	scriptSettings.emoteSpeed = val
-	if speedBox then speedBox.Text = fmtSpeed(val) end
-	saveSettings()
-	applyEmoteSpeeds()
-	if onSpeedChanged then onSpeedChanged(val) end
-end
-local speedHolder = new("Frame", {
-	AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -s(8), 1, -s(10)), Size = UDim2.fromOffset(s(92), s(24)),
-	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.3, BorderSizePixel = 0, ZIndex = 6,
-}, masterViewport)
-round(speedHolder)
-local speedMinus = mkBtn(speedHolder, {Text = "−", Size = UDim2.fromOffset(s(22), s(24)), TextSize = s(16), ZIndex = 7}, C.surfaceHi, 0.4, C.text)
-round(speedMinus)
-local speedPlus = mkBtn(speedHolder, {Text = "+", Size = UDim2.fromOffset(s(22), s(24)), Position = UDim2.new(1, -s(22), 0, 0), TextSize = s(16), ZIndex = 7}, C.surfaceHi, 0.4, C.text)
-round(speedPlus)
-speedBox = new("TextBox", {
-	Position = UDim2.fromOffset(s(22), 0), Size = UDim2.new(1, -s(44), 1, 0), BackgroundTransparency = 1,
-	Text = fmtSpeed(math.clamp(scriptSettings.emoteSpeed or 1, 0, SPEED_MAX)), PlaceholderText = "speed", ClearTextOnFocus = true,
-	Font = Enum.Font.GothamBold, TextSize = s(12), TextColor3 = C.text, ZIndex = 7,
-}, speedHolder)
-speedBox.FocusLost:Connect(function()
-	local n = tonumber((speedBox.Text:gsub("[xX%s]", ""):gsub(",", ".")))
-	applySpeed(n or scriptSettings.emoteSpeed or 1)
-end)
--- tap = one step, hold = repeat (faster after 2s)
-local function bindNudge(btn, dir)
-	local holdId = 0
-	local function nudge(step)
-		applySpeed((scriptSettings.emoteSpeed or 1) + dir * step)
-	end
-	btn.InputBegan:Connect(function(input)
-		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
-		holdId = holdId + 1
-		local my = holdId
-		nudge(SPEED_STEP)
-		task.spawn(function()
-			local t0 = os.clock()
-			task.wait(0.4)
-			while holdId == my and g.Parent do
-				nudge((os.clock() - t0) > 2 and 5 or SPEED_STEP)
-				task.wait(0.06)
-			end
-		end)
-	end)
-	btn.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then holdId = holdId + 1 end
-	end)
-end
-bindNudge(speedMinus, -1)
-bindNudge(speedPlus, 1)
-
 local yInfo = IP + VPH + s(6)
-local nameLabel = new("TextLabel", {Position = UDim2.fromOffset(IP, yInfo), Size = UDim2.fromOffset(innerW - s(42), s(22)), BackgroundTransparency = 1, Text = "No emote selected", Font = Enum.Font.GothamBold, TextSize = s(17), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, rightP)
+local nameLabel = new("TextLabel", {Position = UDim2.fromOffset(IP, yInfo), Size = UDim2.fromOffset(innerW - s(42), s(22)), BackgroundTransparency = 1, Text = "No bundle selected", Font = Enum.Font.GothamBold, TextSize = s(17), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, rightP)
 local creatorLabel = new("TextLabel", {Position = UDim2.fromOffset(IP, yInfo + s(24)), Size = UDim2.fromOffset(innerW - s(42), s(17)), BackgroundTransparency = 1, Text = "Pick one from the list", Font = Enum.Font.Gotham, TextSize = s(13), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, rightP)
 local starBtn = mkBtn(rightP, {Text = "☆", Size = UDim2.fromOffset(s(38), s(38)), Position = UDim2.fromOffset(IP + innerW - s(38), yInfo), TextSize = s(22), Visible = false}, C.surface, 0.2, C.textDim)
 corner(starBtn, s(9))
 
 local ySlots = yInfo + s(44) + s(4)
-local nowPlaying = new("TextLabel", {
-	Position = UDim2.fromOffset(IP, ySlots), Size = UDim2.fromOffset(innerW, s(24)), BackgroundTransparency = 1, Text = "Not playing",
-	Font = Enum.Font.GothamSemibold, TextSize = s(14), TextColor3 = C.textMuted, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
-}, rightP)
+local slotGrid = new("Frame", {Position = UDim2.fromOffset(IP, ySlots), Size = UDim2.fromOffset(innerW, s(60)), BackgroundTransparency = 1}, rightP)
+local cellW = math.floor((innerW - s(6) * 3) / 4)
+new("UIGridLayout", {CellSize = UDim2.fromOffset(cellW, s(28)), CellPadding = UDim2.fromOffset(s(6), s(6)), SortOrder = Enum.SortOrder.LayoutOrder}, slotGrid)
+local slotButtons = {}
+for i, slot in ipairs(buttonOrder) do
+	local b = mkBtn(slotGrid, {Text = shortNames[slot], LayoutOrder = i, TextSize = s(14)}, C.surface, 0.5, C.textMuted)
+	corner(b, s(8))
+	slotButtons[slot] = b
+end
+for _, slot in ipairs({"idle1animation", "idle2animation"}) do
+	local b = mkBtn(slotGrid, {Text = shortNames[slot], LayoutOrder = 1, TextSize = s(14), Visible = false}, C.surface, 0.5, C.textMuted)
+	corner(b, s(8))
+	slotButtons[slot] = b
+end
 
-local yAct = ySlots + s(24) + s(8)
+local yAct = ySlots + s(60) + s(8)
 local halfW = math.floor((innerW - s(10)) / 2)
-local playBtn = mkBtn(rightP, {Text = "▶ Play Emote", Size = UDim2.fromOffset(halfW, s(36)), Position = UDim2.fromOffset(IP, yAct), TextSize = s(14)}, C.surfaceHi, 0.55, C.textMuted)
-corner(playBtn, s(9))
-local stopBtn = mkBtn(rightP, {Text = "■ Stop", Size = UDim2.fromOffset(halfW, s(36)), Position = UDim2.fromOffset(IP + halfW + s(10), yAct), TextSize = s(14)}, Color3.fromRGB(160, 80, 80), 0.6, C.textMuted)
-corner(stopBtn, s(9))
-local sitSetBtn = mkBtn(rightP, {Text = "Set as Sit Emote", Size = UDim2.fromOffset(innerW, s(32)), Position = UDim2.fromOffset(IP, yAct + s(36) + s(8)), TextSize = s(14)}, C.surface, 0.25, C.text)
-corner(sitSetBtn, s(9))
+local wearSelBtn = mkBtn(rightP, {Text = "Wear Selected", Size = UDim2.fromOffset(halfW, s(34)), Position = UDim2.fromOffset(IP, yAct), TextSize = s(14)}, C.surfaceHi, 0.55, C.textMuted)
+corner(wearSelBtn, s(9))
+local wearAllBtn = mkBtn(rightP, {Text = "Wear All", Size = UDim2.fromOffset(halfW, s(34)), Position = UDim2.fromOffset(IP + halfW + s(10), yAct), TextSize = s(14)}, C.surfaceHi, 0.55, C.textMuted)
+corner(wearAllBtn, s(9))
+local resetBtn = mkBtn(rightP, {Text = "RESET TO DEFAULT", Size = UDim2.fromOffset(innerW, s(34)), Position = UDim2.fromOffset(IP, yAct + s(34) + s(8)), TextSize = s(14), Font = Enum.Font.GothamBold}, Color3.fromRGB(160, 80, 80), 0.1, WHITE)
+corner(resetBtn, s(8))
+
+local function updateIdleEditButtons()
+	local enabled = scriptSettings.advanceAnimationEdit
+	slotButtons.idleanimation.Visible = not enabled
+	slotButtons.idle1animation.Visible = enabled
+	slotButtons.idle2animation.Visible = enabled
+	if enabled then
+		slotButtons.idle1animation.LayoutOrder = 1
+		slotButtons.idle2animation.LayoutOrder = 2
+		for i, slot in ipairs(buttonOrder) do
+			if slot ~= "idleanimation" then slotButtons[slot].LayoutOrder = i + 1 end
+		end
+		slotGrid.Size = UDim2.fromOffset(innerW, s(96))
+		yAct = ySlots + s(96) + s(8)
+	else
+		for i, slot in ipairs(buttonOrder) do slotButtons[slot].LayoutOrder = i end
+		slotGrid.Size = UDim2.fromOffset(innerW, s(60))
+		yAct = ySlots + s(60) + s(8)
+	end
+	wearSelBtn.Position = UDim2.fromOffset(IP, yAct)
+	wearAllBtn.Position = UDim2.fromOffset(IP + halfW + s(10), yAct)
+	resetBtn.Position = UDim2.fromOffset(IP, yAct + s(34) + s(8))
+end
 
 
 local toastLbl = new("TextLabel", {
@@ -2000,7 +2013,7 @@ local toastLbl = new("TextLabel", {
 round(toastLbl); pad(toastLbl, s(18), s(18))
 local toastStroke = stroke(toastLbl, C.accent2, 1, 1)
 
-local pill = mkBtn(g, {Text = "EMO", Size = UDim2.fromOffset(s(58), s(58)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -s(50), 0, s(150)), TextSize = s(17), Font = Enum.Font.GothamBlack, Visible = false, Active = true}, C.surfaceHi, 0.1, C.text)
+local pill = mkBtn(g, {Text = "UGC", Size = UDim2.fromOffset(s(58), s(58)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -s(50), 0, s(76)), TextSize = s(17), Font = Enum.Font.GothamBlack, Visible = false, Active = true}, C.surfaceHi, 0.1, C.text)
 round(pill); stroke(pill, C.accent2, 1, 0.5)
 
 local currentTab = "Discover"
@@ -2009,6 +2022,9 @@ local catalogCursor
 local currentPageIndex = 1
 local activeSpec
 local activeBundle
+local currentBundleItems = {}
+local selectedSlot = "idleanimation"
+updateIdleEditButtons()
 local searchGen, masterGen, inspectGen = 0, 0, 0
 local masterTrack, masterRig, masterAnimator
 local cards, skeletons = {}, {}
@@ -2052,34 +2068,17 @@ spinConn = rs.RenderStepped:Connect(function(dt)
 end)
 track(spinConn)
 
-local rigTemplate, rigTemplateChar, rigTemplateAt
-local function getRigTemplate(char)
-	if rigTemplate and rigTemplateChar == char and os.clock() - rigTemplateAt < 30 then return rigTemplate end
-	if rigTemplate then pcall(function() rigTemplate:Destroy() end); rigTemplate = nil end
-	local wasArch = char.Archivable
-	char.Archivable = true
-	local c = char:Clone()
-	char.Archivable = wasArch
-	if not c then return nil end
-	for _, d in ipairs(c:GetDescendants()) do
-		if d:IsA("LuaSourceContainer") or d:IsA("Tool") or d:IsA("Sound") then d:Destroy() end
-	end
-	rigTemplate, rigTemplateChar, rigTemplateAt = c, char, os.clock()
-	return c
-end
-
--- light = true drops accessories: much cheaper to render in the small cards.
-local function buildRig(vpFrame, light)
+local function buildRig(vpFrame)
 	local wm = vpFrame:FindFirstChildOfClass("WorldModel")
 	if wm then wm:ClearAllChildren() else wm = new("WorldModel", {}, vpFrame) end
 	local char = lp.Character or lp.CharacterAdded:Wait()
-	local tmpl = getRigTemplate(char)
-	if not tmpl then return nil end
-	local clone = tmpl:Clone()
-	if light then
-		for _, d in ipairs(clone:GetChildren()) do
-			if d:IsA("Accessory") then d:Destroy() end
-		end
+	local wasArch = char.Archivable
+	char.Archivable = true
+	local clone = char:Clone()
+	char.Archivable = wasArch
+	if not clone then return nil end
+	for _, d in ipairs(clone:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") or d:IsA("Tool") or d:IsA("Sound") then d:Destroy() end
 	end
 	local root = clone:FindFirstChild("HumanoidRootPart")
 	local human = clone:FindFirstChildOfClass("Humanoid")
@@ -2111,43 +2110,60 @@ local function tryPlayTrack(animator, animation, looped)
 		return tr
 	end)
 	if not ok or not pt then return false, nil end
-	local t0 = os.clock()
 	task.wait(0.15)
-	while pt.IsPlaying and pt.Length <= 0 and os.clock() - t0 < 1.5 do task.wait(0.05) end
-	if not pt.IsPlaying or pt.Length <= 0 then
+	if not pt.IsPlaying then
 		pcall(function() pt:Stop() end)
 		return false, nil
 	end
 	return true, pt
 end
 
-local function setPreviewState(state, n)
+local function setPreviewState(state, slot, n)
+	local label = (slot and shortNames[slot]) and string.upper(shortNames[slot]) or ""
 	if state == "empty" then
-		statusChip.Text, statusChip.TextColor3 = "NO EMOTE", C.textMuted
+		statusChip.Text, statusChip.TextColor3 = "NO BUNDLE", C.textMuted
 		previewShimmer.Visible = false
 		hintLabel.Visible = true
 	elseif state == "loading" then
-		statusChip.Text, statusChip.TextColor3 = "LOADING", C.textDim
+		statusChip.Text, statusChip.TextColor3 = label .. "  ·  LOADING", C.textDim
 		previewShimmer.Visible = true
 	elseif state == "retry" then
-		statusChip.Text, statusChip.TextColor3 = "RETRY " .. tostring(n or 1), C.orange
+		statusChip.Text, statusChip.TextColor3 = label .. "  ·  RETRY " .. tostring(n or 1), C.orange
 		previewShimmer.Visible = true
 	elseif state == "playing" then
-		statusChip.Text, statusChip.TextColor3 = "•  PREVIEW", C.accent2
+		statusChip.Text, statusChip.TextColor3 = "•  " .. label, C.accent2
+		previewShimmer.Visible = false
+	elseif state == "missing" then
+		statusChip.Text, statusChip.TextColor3 = "NO ANIMATIONS", C.orange
 		previewShimmer.Visible = false
 	else
-		statusChip.Text, statusChip.TextColor3 = "FAILED", C.red
+		statusChip.Text, statusChip.TextColor3 = label .. "  ·  FAILED", C.red
 		previewShimmer.Visible = false
 	end
 end
 
+local function refreshSlotButtons()
+	for slot, b in pairs(slotButtons) do
+		local has = currentBundleItems[slot] ~= nil
+		if has and slot == selectedSlot and b.Visible then setBtn(b, C.surfaceHi, 0, C.text)
+		elseif has then setBtn(b, C.surface, 0.2, C.text)
+		else setBtn(b, C.surface, 0.5, C.textMuted) end
+	end
+end
+
 local function setActionsEnabled(on)
-	setBtn(playBtn, C.surfaceHi, on and 0.15 or 0.55, on and C.text or C.textMuted)
+	if on then
+		setBtn(wearSelBtn, C.surfaceHi, 0.15, C.text)
+		setBtn(wearAllBtn, C.surfaceHi, 0.15, C.text)
+	else
+		setBtn(wearSelBtn, C.surfaceHi, 0.55, C.textMuted)
+		setBtn(wearAllBtn, C.surfaceHi, 0.55, C.textMuted)
+	end
 end
 
 local function refreshActiveInfo()
 	if not activeBundle then
-		nameLabel.Text = "No emote selected"
+		nameLabel.Text = "No bundle selected"
 		creatorLabel.Text = "Pick one from the list"
 		masterBadge.Visible = false
 		starBtn.Visible = false
@@ -2208,111 +2224,282 @@ local function updateSelection()
 	end
 end
 
-onSpeedChanged = function(val)
-	if masterTrack then pcall(function() masterTrack:AdjustSpeed(val) end) end
-end
+editToggle.MouseButton1Click:Connect(function()
+    scriptSettings.advanceAnimationEdit = not scriptSettings.advanceAnimationEdit
+    editToggle.Text = scriptSettings.advanceAnimationEdit and "ON" or "OFF"
+    setBtn(editToggle, scriptSettings.advanceAnimationEdit and C.accent2 or C.surface, 0, scriptSettings.advanceAnimationEdit and Color3.new(0,0,0) or C.textDim)
+    if scriptSettings.advanceAnimationEdit then
+        if selectedSlot == "idleanimation" then
+            if currentBundleItems.idle1animation then
+                selectedSlot = "idle1animation"
+            else
+                for _, name in ipairs(buttonOrder) do
+                    if name ~= "idleanimation" and currentBundleItems[name] then selectedSlot = name; break end
+                end
+            end
+        end
+    else
+        if selectedSlot == "idle1animation" or selectedSlot == "idle2animation" then
+            if currentBundleItems.idleanimation then
+                selectedSlot = "idleanimation"
+            else
+                selectedSlot = nil
+                for _, name in ipairs(buttonOrder) do
+                    if currentBundleItems[name] then selectedSlot = name; break end
+                end
+                selectedSlot = selectedSlot or "idleanimation"
+            end
+        end
+    end
+    saveSettings()
+    refreshIdleToggles()
+    updateIdleEditButtons()
+    refreshSlotButtons()
+    updateSelection()
+end)
 
--- The preview rig gets the sit height only while it shows the emote that is set as the sit emote.
-onSitHeightChanged = function() end -- the height only affects the real character
-onSitPreview = function(se)
-	if inspectBundle then inspectBundle({Id = se.Id, Name = se.Name}) end
-end
 
-onEmoteChanged = function()
-	local playing = emoteState.track ~= nil and emoteState.id ~= nil
-	if playing then
-		nowPlaying.Text = "▶ Playing: " .. tostring(emoteState.name)
-		nowPlaying.TextColor3 = C.accent2
-	else
-		nowPlaying.Text = "Not playing"
-		nowPlaying.TextColor3 = C.textMuted
+local function runMasterPlayback(myGen, payload, slot, tracks)
+	local refetched = false
+	local idx, fails = 1, 0
+	while myGen == masterGen do
+		local tr = tracks[idx]
+		local ok, played = false, nil
+		if tr then ok, played = tryPlayTrack(masterAnimator, tr, #tracks == 1) end
+		if myGen ~= masterGen then
+			if played then pcall(function() played:Stop(0) end) end
+			return nil
+		end
+		if ok then
+			fails = 0
+			masterTrack = played
+			applySpeed(masterTrack, slot)
+			setPreviewState("playing", slot)
+			if #tracks == 1 then return true end
+			played.Stopped:Wait()
+			idx = idx % #tracks + 1
+		else
+			fails = fails + 1
+			if fails >= 2 * math.max(#tracks, 1) then
+				if refetched then return false end
+				refetched, fails = true, 0
+				clearAssetCache(payload.Id)
+				task.wait(0.4)
+				if myGen ~= masterGen then return nil end
+				tracks = getTracksFor(payload, slot)
+				idx = 1
+				if #tracks == 0 then return false end
+			else
+				idx = idx % math.max(#tracks, 1) + 1
+				task.wait(0.3)
+			end
+		end
 	end
-	setBtn(stopBtn, Color3.fromRGB(160, 80, 80), playing and 0.1 or 0.6, playing and WHITE or C.textMuted)
-	for _, c in ipairs(cards) do
-		if c.box.Parent and c.refreshPlay then c.refreshPlay() end
-	end
+	return nil
 end
 
-playMaster = function()
-	if not activeBundle then return end
+playMaster = function(slot)
+	local payload = currentBundleItems[slot]
+	if not payload then return end
 	masterGen = masterGen + 1
 	local myGen = masterGen
-	local id, name = activeBundle.Id, activeBundle.Name
 	if masterTrack then pcall(function() masterTrack:Stop(0.1) end); masterTrack = nil end
-	setPreviewState("loading")
+	setPreviewState("loading", slot)
 	task.spawn(function()
 		if not masterAnimator or not masterRig or not masterRig.Parent then
 			masterRig, masterAnimator = buildRig(masterViewport)
 		end
-		onSitHeightChanged()
 		if myGen ~= masterGen then return end
-		if not masterAnimator then setPreviewState("failed"); return end
-		for attempt = 1, 3 do
-			local list
-			list = resolveTracks({Id = id, Name = name}, attempt)
-			for _, anim in ipairs(list) do
-				local ok, played = tryPlayTrack(masterAnimator, anim, true)
-				if myGen ~= masterGen then
-					if played then pcall(function() played:Stop(0) end) end
-					return
-				end
-				if ok then
-					masterTrack = played
-					pcall(function() played:AdjustSpeed(scriptSettings.emoteSpeed or 1) end)
-					setPreviewState("playing")
-					return
-				end
-			end
-			setPreviewState("retry", attempt)
-			clearAssetCache(id)
-			task.wait(0.5 + attempt * 0.3)
+		if not masterAnimator then setPreviewState("failed", slot); return end
+		local tracks = {}
+		for attempt = 0, 4 do
+			tracks = getTracksFor(payload, slot)
+			if #tracks > 0 then break end
+			if myGen ~= masterGen then return end
+			setPreviewState("retry", slot, attempt + 1)
+			clearAssetCache(payload.Id)
+			task.wait(math.min(0.5 + attempt * 0.3, 2.5))
 			if myGen ~= masterGen then return end
 		end
-		setPreviewState("failed")
+		if myGen ~= masterGen then return end
+		if #tracks == 0 then setPreviewState("failed", slot); return end
+		local result = runMasterPlayback(myGen, payload, slot, tracks)
+		if result == false and myGen == masterGen then setPreviewState("failed", slot) end
 	end)
 end
 
 inspectBundle = function(entry)
 	activeBundle = {Id = entry.Id, Name = entry.Name or "Unknown"}
 	inspectGen = inspectGen + 1
+	local myInspect = inspectGen
+	masterGen = masterGen + 1
 	if masterTrack then pcall(function() masterTrack:Stop(0.1) end); masterTrack = nil end
+	table.clear(currentBundleItems)
 	hintLabel.Visible = false
 	seedMeta(entry)
 	ensureMeta(entry.Id, true)
 	refreshActiveInfo()
-	setActionsEnabled(true)
+	refreshSlotButtons()
+	setActionsEnabled(false)
+	setPreviewState("loading", selectedSlot)
 	updateSelection()
-	masterRig, masterAnimator = nil, nil
-	playMaster()
+	task.spawn(function()
+		local details = getDetails(entry.Id)
+		if myInspect ~= inspectGen then return end
+		if not details then setPreviewState("failed", selectedSlot); return end
+		for k, v in pairs(mapBundleItems(details.Items)) do currentBundleItems[k] = v end
+		local slot = currentBundleItems[selectedSlot] and selectedSlot or nil
+		if not slot then
+			for _, name in ipairs(buttonOrder) do
+				if currentBundleItems[name] then slot = name; break end
+			end
+		end
+		if not slot then
+			refreshSlotButtons()
+			setPreviewState("missing", selectedSlot)
+			return
+		end
+		selectedSlot = slot
+		refreshSlotButtons()
+		setActionsEnabled(true)
+		masterRig, masterAnimator = nil, nil
+		playMaster(slot)
+	end)
 end
 
-sitSetBtn.MouseButton1Click:Connect(function()
-	if not activeBundle then toast("Pick an emote first", "bad"); return end
-	scriptSettings.sitEmote = {Id = activeBundle.Id, Name = activeBundle.Name}
-	scriptSettings.sitEnabled = true
-	saveSettings()
-	refreshSitPanel()
-	refreshSit()
-	onSitHeightChanged()
-	toast("Sit emote: " .. tostring(activeBundle.Name), "ok")
-end)
+for _, slot in ipairs(buttonOrder) do
+	slotButtons[slot].MouseButton1Click:Connect(function()
+		if not activeBundle or not currentBundleItems[slot] then return end
+		selectedSlot = slot
+		refreshSlotButtons()
+		playMaster(slot)
+	end)
+end
+for _, slot in ipairs({"idle1animation", "idle2animation"}) do
+	slotButtons[slot].MouseButton1Click:Connect(function()
+		if not activeBundle or not currentBundleItems[slot] then return end
+		selectedSlot = slot
+		refreshSlotButtons()
+		playMaster(slot)
+	end)
+end
 
-playBtn.MouseButton1Click:Connect(function()
+wearSelBtn.MouseButton1Click:Connect(function()
 	if not activeBundle or wearBusy then return end
+	local payload = currentBundleItems[selectedSlot]
+	if not payload then return end
+	if not lp.Character then toast("No character found", "bad"); return end
 	wearBusy = true
-	playBtn.Text = "Loading…"
-	playEmoteById(activeBundle.Id, activeBundle.Name, function()
-		playBtn.Text = "▶ Play Emote"
+	wearSelBtn.Text = "Equipping…"
+	local slot = selectedSlot
+	task.spawn(function()
+		local list = getTracksFor(payload, slot)
+		if #list > 0 then
+			preloadAnimations(list)
+			local n = equipMap(lp.Character, {[slot] = list}, true)
+			if n > 0 and activeBundle and not activeBundle.IsPreset then 
+				recordHistory(activeBundle.Id, activeBundle.Name) 
+				lastPackData.Id = activeBundle.Id
+                lastPackData.Name = activeBundle.Name
+                saveAnimationSnapshot()
+			end
+			toast(n > 0 and ("Equipped " .. shortNames[slot]) or "Couldn't equip that slot", n > 0 and "ok" or "bad")
+		else
+			toast("Animation failed to load", "bad")
+		end
+		wearSelBtn.Text = "Wear Selected"
 		wearBusy = false
 	end)
 end)
 
-stopBtn.MouseButton1Click:Connect(function()
-	if emoteState.track then
-		stopEmote(0.2)
-	else
-		toast("Nothing is playing")
-	end
+wearAllBtn.MouseButton1Click:Connect(function()
+	if not activeBundle or wearBusy or next(currentBundleItems) == nil then return end
+	if not lp.Character then toast("No character found", "bad"); return end
+	wearBusy = true
+	wearAllBtn.Text = "Equipping…"
+	task.spawn(function()
+		local n = applyBundleItemsToCharacter(currentBundleItems)
+		if n > 0 and activeBundle and not activeBundle.IsPreset then 
+			recordHistory(activeBundle.Id, activeBundle.Name) 
+			lastPackData.Id = activeBundle.Id
+            lastPackData.Name = activeBundle.Name
+            saveAnimationSnapshot()
+		end
+		toast(n > 0 and ("Equipped " .. n .. " animations") or "Nothing could be equipped", n > 0 and "ok" or "bad")
+		wearAllBtn.Text = "Wear All"
+		wearBusy = false
+	end)
+end)
+
+local resetBusy = false
+resetBtn.MouseButton1Click:Connect(function()
+	if resetBusy then return end
+	resetBusy = true
+	resetBtn.Text = "RESETTING..."
+
+	task.spawn(function()
+		local function finishReset()
+			if resetBtn and resetBtn.Parent then resetBtn.Text = "RESET TO DEFAULT" end
+			resetBusy = false
+		end
+
+		for k in pairs(equippedAnims) do equippedAnims[k] = nil end
+        sessionAnimationSnapshot = nil
+		saveJSON(EQUIPPED_FILE, equippedAnims)
+		lastPackData = {Version = 2, Animations = {}}
+        saveJSON(LAST_PACK_FILE, lastPackData)
+
+		local char = lp.Character
+		local human = char and char:FindFirstChildOfClass("Humanoid")
+		if not char or not human then
+			toast("No character found", "bad")
+			finishReset()
+			return
+		end
+
+		local original = env[ANIMATE_ORIGINAL_KEY]
+		local animate = char:FindFirstChild("Animate") or char:WaitForChild("Animate", 5)
+		if not animate then
+			toast("Animate script not found", "bad")
+			finishReset()
+			return
+		end
+		if type(original) ~= "table" or original.Char ~= char or next(original.Folders or {}) == nil then
+			toast("Original animations of this character were not captured", "bad")
+			finishReset()
+			return
+		end
+
+		for _, tr in ipairs(human:GetPlayingAnimationTracks()) do
+			pcall(function() tr:Stop(0) end)
+		end
+		pcall(function() animate.Disabled = true end)
+
+		local restored = 0
+		for folderName, list in pairs(original.Folders) do
+			local folder = animate:FindFirstChild(folderName)
+			if folder then
+				for _, child in ipairs(folder:GetChildren()) do
+					if child:IsA("Animation") then child:Destroy() end
+				end
+				for _, saved in ipairs(list) do
+					local ok, copy = pcall(function() return saved:Clone() end)
+					if ok and copy then copy.Parent = folder end
+				end
+				restored += 1
+			end
+		end
+
+		task.wait(0.1)
+		pcall(function() animate.Disabled = false end)
+
+		if restored > 0 then
+			toast("Animations reset to your original ones", "ok")
+		else
+			toast("Could not restore the original animations", "bad")
+		end
+		finishReset()
+	end)
 end)
 
 local function toggleBookmark(id, name)
@@ -2326,6 +2513,7 @@ local function toggleBookmark(id, name)
 		savedBookmarks[key] = {Id = id, Name = name, Fav = false, Time = tick(), Kind = mt.kind, Amount = mt.amount, Creator = mt.creator}
 		nowSaved = true
 		ensureMeta(id, true)
+		captureBundleData(id)
 	end
 	saveJSON(SAVED_BUNDLES_FILE, savedBookmarks)
 	for _, c in ipairs(cards) do
@@ -2383,7 +2571,6 @@ local function updatePager(total)
 	setBtn(nextBtn, C.surfaceHi, canNext and 0.3 or 0.7, canNext and C.text or C.textMuted)
 end
 
-local prefetchGen = 0
 local cardOrder = 0
 local function buildCard(entry, idx)
 	local id = entry.Id
@@ -2423,7 +2610,7 @@ local function buildCard(entry, idx)
 	local cardActions = new("Frame", {Position = UDim2.fromOffset(cpad, CH - AH - cpad), Size = UDim2.fromOffset(CW - cpad * 2, AH), BackgroundTransparency = 1, ZIndex = 6}, box)
 	local saveBtn = mkBtn(cardActions, {Text = "+ Save", Size = UDim2.new(0.5, -s(3), 1, 0), TextSize = s(12), ZIndex = 6}, C.surfaceHi, 0.25, C.textDim)
 	corner(saveBtn, s(6))
-	local wearBtn = mkBtn(cardActions, {Text = "▶ Play", Size = UDim2.new(0.5, -s(3), 1, 0), Position = UDim2.new(0.5, s(3), 0, 0), TextSize = s(12), ZIndex = 6}, C.surfaceHi, 0.15, C.text)
+	local wearBtn = mkBtn(cardActions, {Text = "▶ Wear", Size = UDim2.new(0.5, -s(3), 1, 0), Position = UDim2.new(0.5, s(3), 0, 0), TextSize = s(12), ZIndex = 6}, C.surfaceHi, 0.15, C.text)
 	corner(wearBtn, s(6))
 
 	local function refreshSave()
@@ -2447,12 +2634,7 @@ local function buildCard(entry, idx)
 		end)
 	end
 
-	local function refreshPlay()
-		local playingThis = emoteState.track ~= nil and emoteState.id ~= nil and tostring(emoteState.id) == key
-		wearBtn.Text = playingThis and "■ Stop" or "▶ Play"
-	end
-	local record = {key = key, box = box, skeleton = skeleton, refreshSave = refreshSave, refreshPlay = refreshPlay}
-	refreshPlay()
+	local record = {key = key, box = box, skeleton = skeleton, refreshSave = refreshSave}
 	record.restore = function()
 		local selected = activeBundle ~= nil and tostring(activeBundle.Id) == key
 		boxStroke.Color = selected and C.accent2 or C.stroke
@@ -2475,18 +2657,14 @@ local function buildCard(entry, idx)
 
 	saveBtn.MouseButton1Click:Connect(function() toggleBookmark(id, entry.Name) end)
 	wearBtn.MouseButton1Click:Connect(function()
-		if emoteState.track ~= nil and emoteState.id ~= nil and tostring(emoteState.id) == key then
-			stopEmote(0.2)
-			return
-		end
 		wearBtn.Text = "…"
-		playEmoteById(id, entry.Name, function()
-			if wearBtn.Parent then refreshPlay() end
+		wearBundle(id, entry.Name, function()
+			if wearBtn.Parent then wearBtn.Text = "▶ Wear" end
 		end)
 	end)
 
 	task.spawn(function()
-		task.wait(0.2 * idx)
+		task.wait(0.14 * idx)
 		if not box.Parent then return end
 		local function dropSkeleton()
 			if skeleton.Parent then
@@ -2497,26 +2675,33 @@ local function buildCard(entry, idx)
 				end)
 			end
 		end
+		local details = getDetails(id)
+		if not box.Parent then return end
+		if not details then dropSkeleton(); return end
+		local map = mapBundleItems(details.Items)
+		local usable = {}
+		for _, slot in ipairs(CARD_ORDER) do
+			if map[slot] and #usable < 4 then usable[#usable + 1] = {slot = slot, payload = map[slot]} end
+		end
+		if #usable == 0 then dropSkeleton(); return end
 		local rig, animator = buildRig(box)
 		if not rig or not box.Parent then dropSkeleton(); return end
-		local current
-		for attempt = 1, 8 do
-			if not box.Parent then break end
-			local cachedList, hasReal = getCachedTracks({Id = id, Name = entry.Name})
-			if not hasReal then queueFetch(id) end
-			for _, anim in ipairs(hasReal and cachedList or {}) do
-				local ok, played = tryPlayTrack(animator, anim, true)
-				if ok then
-					current = played
-					pcall(function() played:AdjustSpeed(scriptSettings.emoteSpeed or 1) end)
-					break
-				end
+		local i, current = 1, nil
+		while box.Parent do
+			local u = usable[i]
+			local list = getTracksFor(u.payload, u.slot)
+			if #list > 0 then
+				if current then pcall(function() current:Stop(0.1) end); current = nil end
+				local ok, played = tryPlayTrack(animator, list[1], #list == 1)
+				if ok then 
+                    current = played 
+                    applySpeed(current, u.slot)
+                    dropSkeleton() 
+                end
 			end
-			if current then break end
-			task.wait(0.8)
+			task.wait(2.6)
+			i = i % #usable + 1
 		end
-		dropSkeleton()
-		while box.Parent do task.wait(1) end
 		if current then pcall(function() current:Stop(0) end) end
 	end)
 end
@@ -2527,7 +2712,7 @@ drawGridPage = function(dataList)
 	gridMsg.Visible = false
 
 	if not dataList or #dataList == 0 then
-		showGridMessage(currentTab == "Saved" and "No saved emotes match" or (currentTab == "Recent" and "No recently played emotes yet" or "No results"))
+		showGridMessage(currentTab == "Saved" and "No saved bundles match" or (currentTab == "Recent" and "No recently used bundles yet" or "No results"))
 		updatePager(0)
 		return
 	end
@@ -2634,6 +2819,11 @@ local CHIP_SETS = {
 		{label = "Offsale",   tag = "is:offsale"},
 		{label = "Paid", tag = "is:paid"},
 		{label = "Priciest", tag = "sort:pricehightolow"},
+	},
+	Presets = {
+		{label = "Newest", tag = "sort:newest"},
+		{label = "Oldest", tag = "sort:oldest"},
+		{label = "A–Z",    tag = "sort:name"},
 	},
 	Recent = {
 		{label = "Newest",   tag = "sort:newest"},
@@ -2747,7 +2937,7 @@ local function getSuggestions()
 
 	local used = {}
 	for _, tg in ipairs(parseQuery(text).tags) do used[tg.key] = true end
-	local keys = (currentTab == "Discover" and KEYS_DISCOVER) or (currentTab == "Saved" and KEYS_SAVED) or KEYS_RECENT
+	local keys = (currentTab == "Discover" and KEYS_DISCOVER) or (currentTab == "Saved" and KEYS_SAVED) or (currentTab == "Presets" and KEYS_PRESETS) or KEYS_RECENT
 	for _, k in ipairs(keys) do
 		local ak = KEY_ALIASES[k] or k
 		if not used[ak] and (lower == "" or k:find(lower, 1, true) == 1) and (k .. ":") ~= lower then
@@ -2765,9 +2955,13 @@ local function getSuggestions()
 			count += 1
 			out[#out + 1] = {label = name, apply = before .. name .. " ", run = true}
 		end
-		for _, v in ipairs(historyList) do consider(v.Name) end
-		for _, v in pairs(savedBookmarks) do if type(v) == "table" then consider(v.Name) end end
-		for _, v in ipairs(searchResults) do consider(v.Name) end
+		if currentTab == "Presets" then
+			for _, v in ipairs(presetList) do consider(v.Name) end
+		else
+			for _, v in ipairs(historyList) do consider(v.Name) end
+			for _, v in pairs(savedBookmarks) do if type(v) == "table" then consider(v.Name) end end
+			for _, v in ipairs(searchResults) do consider(v.Name) end
+		end
 	end
 
 	while #out > 8 do table.remove(out) end
@@ -2816,6 +3010,396 @@ track(uis.InputBegan:Connect(function(input)
 	end
 end))
 
+local renderPresets, presetPanel, presetEmpty, saveCurrentBtn, hideConfirm, confirmOverlay
+do
+	local ROW_H = s(54)
+	local focusNameId
+	local pendingDelete
+
+	presetPanel = new("ScrollingFrame", {
+		Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.panel, BackgroundTransparency = 0.55,
+		BorderSizePixel = 0, ScrollBarThickness = s(3), ScrollBarImageColor3 = C.surfaceHi, CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y, Visible = false, ClipsDescendants = true, ZIndex = 2,
+	}, left)
+	corner(presetPanel, s(12)); stroke(presetPanel, C.stroke, 1, 0.7)
+	new("UIListLayout", {Padding = UDim.new(0, s(6)), SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center}, presetPanel)
+	pad(presetPanel, s(8), s(8), s(8), s(8))
+
+	presetEmpty = new("TextLabel", {
+		Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundTransparency = 1, Text = "",
+		Font = Enum.Font.GothamSemibold, TextSize = s(15), TextColor3 = C.textMuted, TextWrapped = true, Visible = false, ZIndex = 4,
+	}, left)
+
+	saveCurrentBtn = mkBtn(chipsRow, {
+		Text = "+ Save current", AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, CHIP_H),
+		TextSize = s(13), LayoutOrder = 0, Visible = false,
+	}, C.surfaceHi, 0.15, C.text)
+	corner(saveCurrentBtn, math.floor(CHIP_H / 2)); pad(saveCurrentBtn, s(14), s(14))
+
+	confirmOverlay = new("TextButton", {
+		Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.overlay, BackgroundTransparency = 0.35, BorderSizePixel = 0, Text = "",
+		AutoButtonColor = false, Visible = false, Active = true, ZIndex = 90,
+	}, mf)
+	local DW, DH = s(300), s(152)
+	local dlg = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(DW, DH),
+		BackgroundColor3 = C.panel, BorderSizePixel = 0, Active = true, ZIndex = 91,
+	}, confirmOverlay)
+	corner(dlg, s(14)); stroke(dlg, C.stroke, 1, 0.2)
+	local dlgScale = new("UIScale", {Scale = 1}, dlg)
+	new("TextLabel", {
+		Position = UDim2.fromOffset(s(16), s(14)), Size = UDim2.fromOffset(DW - s(32), s(22)), BackgroundTransparency = 1,
+		Text = "Delete preset?", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 92,
+	}, dlg)
+	local confirmMsg = new("TextLabel", {
+		Position = UDim2.fromOffset(s(16), s(42)), Size = UDim2.fromOffset(DW - s(32), s(50)), BackgroundTransparency = 1,
+		Text = "", Font = Enum.Font.Gotham, TextSize = s(14), TextColor3 = C.textDim, TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 92,
+	}, dlg)
+	local btnW = math.floor((DW - s(32) - s(10)) / 2)
+	local cancelBtn = mkBtn(dlg, {Text = "Cancel", Size = UDim2.fromOffset(btnW, s(36)), Position = UDim2.fromOffset(s(16), DH - s(16) - s(36)), TextSize = s(14), ZIndex = 92}, C.surfaceHi, 0.1, C.text)
+	corner(cancelBtn, s(9))
+	local deleteBtn = mkBtn(dlg, {Text = "Delete", Size = UDim2.fromOffset(btnW, s(36)), Position = UDim2.fromOffset(s(16) + btnW + s(10), DH - s(16) - s(36)), TextSize = s(14), ZIndex = 92}, Color3.fromRGB(160, 84, 84), 0, WHITE)
+	corner(deleteBtn, s(9))
+
+	hideConfirm = function()
+		pendingDelete = nil
+		confirmOverlay.Visible = false
+	end
+	local function showConfirm(p)
+		pendingDelete = p
+		confirmMsg.Text = 'Do you want to delete this preset?\n"' .. tostring(p.Name) .. '"'
+		confirmOverlay.BackgroundTransparency = 1
+		confirmOverlay.Visible = true
+		dlgScale.Scale = 0.9
+		tw(confirmOverlay, 0.15, {BackgroundTransparency = 0.35})
+		tw(dlgScale, 0.22, {Scale = 1}, Enum.EasingStyle.Back)
+	end
+	cancelBtn.MouseButton1Click:Connect(hideConfirm)
+	confirmOverlay.MouseButton1Click:Connect(hideConfirm)
+	deleteBtn.MouseButton1Click:Connect(function()
+		local p = pendingDelete
+		hideConfirm()
+		if not p then return end
+		for i = #presetList, 1, -1 do
+			if presetList[i] == p then table.remove(presetList, i) end
+		end
+		saveJSON(PRESETS_FILE, presetList)
+		renderPresets(activeSpec or {})
+		toast("Preset deleted")
+	end)
+
+	local function snapshotEquipped()
+		local anims, any = {}, false
+		for slot, list in pairs(equippedAnims) do
+			if type(list) == "table" and #list > 0 then
+				local copy = {}
+				for _, a in ipairs(list) do copy[#copy + 1] = {Name = a.Name, AnimationId = a.AnimationId} end
+				anims[slot] = copy
+				any = true
+			end
+		end
+		return anims, any
+	end
+
+	local function nextPresetName()
+		local maxN = 0
+		for _, p in ipairs(presetList) do
+			local n = tonumber(string.match(p.Name or "", "^[Pp]reset (%d+)$"))
+			if n and n > maxN then maxN = n end
+		end
+		return "Preset " .. (maxN + 1)
+	end
+
+	local function summary(p)
+		local names, n = {}, 0
+		for _, slot in ipairs(buttonOrder) do
+			local l = p.Anims and p.Anims[slot]
+			if type(l) == "table" and #l > 0 then
+				n += 1
+				names[#names + 1] = shortNames[slot]
+			end
+		end
+		return n .. (n == 1 and " slot" or " slots") .. "  ·  " .. table.concat(names, " · ")
+	end
+
+	local function inspectPreset(p)
+		local count = 0
+		for _ in pairs(p.Anims or {}) do count += 1 end
+		activeBundle = {Id = "preset:" .. tostring(p.Id), Name = p.Name, IsPreset = true, Count = count}
+		inspectGen = inspectGen + 1
+		masterGen = masterGen + 1
+		if masterTrack then pcall(function() masterTrack:Stop(0.1) end); masterTrack = nil end
+		table.clear(currentBundleItems)
+		hintLabel.Visible = false
+		for slot, list in pairs(p.Anims or {}) do
+			if type(list) == "table" and #list > 0 then
+				currentBundleItems[slot] = {Id = "preset:" .. tostring(p.Id) .. "/" .. slot, Name = p.Name, AssetType = slot, Direct = list}
+			end
+		end
+		if currentBundleItems.idleanimation then
+			currentBundleItems.idle1animation = currentBundleItems.idleanimation
+			currentBundleItems.idle2animation = currentBundleItems.idleanimation
+		end
+		refreshActiveInfo()
+		updateSelection()
+		local slot = currentBundleItems[selectedSlot] and selectedSlot or nil
+		if not slot then
+			for _, name in ipairs(buttonOrder) do
+				if currentBundleItems[name] then slot = name; break end
+			end
+		end
+		if not slot then
+			refreshSlotButtons()
+			setActionsEnabled(false)
+			setPreviewState("missing", selectedSlot)
+			return
+		end
+		selectedSlot = slot
+		refreshSlotButtons()
+		setActionsEnabled(true)
+		masterRig, masterAnimator = nil, nil
+		playMaster(slot)
+	end
+
+	local function buildPresetCard(p, idx)
+		local key = "preset:" .. tostring(p.Id)
+		cardOrder += 1
+
+		local box = new("ViewportFrame", {
+			Name = "Card", BackgroundColor3 = C.panel, BackgroundTransparency = 0.25, BorderSizePixel = 0, ClipsDescendants = true,
+			Size = UDim2.fromOffset(CW, CH),
+			LayoutOrder = cardOrder,
+			Ambient = Color3.fromRGB(160, 160, 165), LightColor = WHITE, LightDirection = Vector3.new(-1, -1.5, -1),
+		}, gridHolder)
+		corner(box, s(12))
+		local boxStroke = stroke(box, C.stroke, 1, 0.5)
+		local boxScale = new("UIScale", {Scale = 0.86}, box)
+		tw(boxScale, 0.3 + idx * 0.05, {Scale = 1}, Enum.EasingStyle.Back)
+
+		local skeleton = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.surface, BackgroundTransparency = 0.15, BorderSizePixel = 0, ZIndex = 2}, box)
+		corner(skeleton, s(12)); applyShimmer(skeleton, C.panel, C.surfaceHi)
+
+		local cpad = s(6)
+		local count = 0
+		for _, list in pairs(p.Anims or {}) do
+			if type(list) == "table" and #list > 0 then count += 1 end
+		end
+		new("TextLabel", {
+			Position = UDim2.fromOffset(cpad + s(4), CH - AH - cpad - s(40)), Size = UDim2.fromOffset(CW - cpad * 2 - s(8), s(14)), BackgroundTransparency = 1,
+			Text = count .. (count == 1 and " slot" or " slots"), Font = Enum.Font.Gotham, TextSize = s(12), TextColor3 = C.textDim,
+			TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 4,
+		}, box)
+		local nameBox = new("TextBox", {
+			Position = UDim2.fromOffset(cpad, CH - AH - cpad - s(24)), Size = UDim2.fromOffset(CW - cpad * 2, s(22)), BackgroundColor3 = C.overlay,
+			BackgroundTransparency = 1, BorderSizePixel = 0, Text = p.Name, ClearTextOnFocus = false, TextEditable = false,
+			Font = Enum.Font.GothamBold, TextSize = s(15), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd, ClipsDescendants = true, ZIndex = 4,
+		}, box)
+		corner(nameBox, s(6)); pad(nameBox, s(4), s(4))
+
+		local hit = new("TextButton", {Size = UDim2.new(1, 0, 1, -(AH + s(12))), BackgroundTransparency = 1, Text = "", ZIndex = 5}, box)
+
+		local cardActions = new("Frame", {Position = UDim2.fromOffset(cpad, CH - AH - cpad), Size = UDim2.fromOffset(CW - cpad * 2, AH), BackgroundTransparency = 1, ZIndex = 6}, box)
+		local delBtn = mkBtn(cardActions, {Text = "Delete", Size = UDim2.new(0.5, -s(3), 1, 0), TextSize = s(12), ZIndex = 6}, C.badBg, 0.2, C.badTx)
+		corner(delBtn, s(6))
+		local wearBtn = mkBtn(cardActions, {Text = "▶ Wear", Size = UDim2.new(0.5, -s(3), 1, 0), Position = UDim2.new(0.5, s(3), 0, 0), TextSize = s(12), ZIndex = 6}, C.surfaceHi, 0.15, C.text)
+		corner(wearBtn, s(6))
+
+		-- edit icon in the card's top-right corner: rename this preset
+		local editBtn = mkBtn(box, {Text = "✏️", Size = UDim2.fromOffset(s(28), s(28)), Position = UDim2.new(1, -s(32), 0, s(4)), TextSize = s(15), ZIndex = 7}, C.overlay, 0.4, C.textDim)
+		round(editBtn)
+
+		local function beginEdit()
+			if not nameBox.Parent then return end
+			nameBox.TextEditable = true
+			tw(nameBox, 0.12, {BackgroundTransparency = 0.25})
+			pcall(function()
+				nameBox:CaptureFocus()
+				nameBox.SelectionStart = 1
+				nameBox.CursorPosition = #nameBox.Text + 1
+			end)
+		end
+		editBtn.MouseButton1Click:Connect(function() task.delay(0.03, beginEdit) end)
+		nameBox.FocusLost:Connect(function()
+			nameBox.TextEditable = false
+			tw(nameBox, 0.12, {BackgroundTransparency = 1})
+			local newName = nameBox.Text
+			newName = newName:gsub("%c", "")
+			newName = newName:gsub("^%s+", "")
+			newName = newName:gsub("%s+$", "")
+			newName = newName:sub(1, 24)
+			if newName == "" then
+				nameBox.Text = p.Name
+			elseif newName ~= p.Name then
+				p.Name = newName
+				nameBox.Text = newName
+				if activeBundle and activeBundle.IsPreset and activeBundle.Id == key then
+					activeBundle.Name = newName
+					refreshActiveInfo()
+				end
+				saveJSON(PRESETS_FILE, presetList)
+				toast("Renamed to " .. newName, "ok")
+			else
+				nameBox.Text = newName
+			end
+		end)
+
+		local record = {key = key, box = box, skeleton = skeleton, refreshSave = function() end}
+		record.restore = function()
+			local selected = activeBundle ~= nil and tostring(activeBundle.Id) == key
+			boxStroke.Color = selected and C.accent2 or C.stroke
+			boxStroke.Thickness = selected and 2 or 1
+			boxStroke.Transparency = selected and 0 or 0.5
+		end
+		cards[#cards + 1] = record
+		record.restore()
+
+		hit.MouseEnter:Connect(function()
+			tw(box, 0.12, {BackgroundColor3 = C.surface})
+			boxStroke.Color = C.accent2
+			boxStroke.Transparency = 0
+		end)
+		hit.MouseLeave:Connect(function()
+			tw(box, 0.15, {BackgroundColor3 = C.panel})
+			record.restore()
+		end)
+		hit.MouseButton1Click:Connect(function() inspectPreset(p) end)
+		delBtn.MouseButton1Click:Connect(function() showConfirm(p) end)
+
+		local busy = false
+		wearBtn.MouseButton1Click:Connect(function()
+			if busy then return end
+			if not lp.Character then toast("No character found", "bad"); return end
+			busy = true
+			wearBtn.Text = "…"
+			task.spawn(function()
+				local n = equipMap(lp.Character, p.Anims or {}, true)
+				toast(n > 0 and ("Equipped " .. p.Name) or "Couldn't equip that preset", n > 0 and "ok" or "bad")
+				if wearBtn.Parent then wearBtn.Text = "▶ Wear" end
+				busy = false
+			end)
+		end)
+
+		if focusNameId == p.Id then
+			focusNameId = nil
+			task.delay(0.6, beginEdit)
+		end
+
+		-- live preview: cycles through the preset's animations like the other tabs' cards
+		task.spawn(function()
+			task.wait(0.14 * idx)
+			if not box.Parent then return end
+			local function dropSkeleton()
+				if skeleton.Parent then
+					tw(skeleton, 0.25, {BackgroundTransparency = 1})
+					task.delay(0.3, function()
+						stopShimmer(skeleton)
+						skeleton:Destroy()
+					end)
+				end
+			end
+			local map = {}
+			for slot, list in pairs(p.Anims or {}) do
+				if type(list) == "table" and #list > 0 then
+					map[slot] = {Id = key .. "/" .. slot, Name = p.Name, AssetType = slot, Direct = list}
+				end
+			end
+			if map.idleanimation then
+				map.idle1animation = map.idleanimation
+				map.idle2animation = map.idleanimation
+			end
+			local usable = {}
+			for _, slot in ipairs(CARD_ORDER) do
+				if map[slot] and #usable < 4 then usable[#usable + 1] = {slot = slot, payload = map[slot]} end
+			end
+			if #usable == 0 then dropSkeleton(); return end
+			local rig, animator = buildRig(box)
+			if not rig or not box.Parent then dropSkeleton(); return end
+			local i, current = 1, nil
+			while box.Parent do
+				local u = usable[i]
+				local list = getTracksFor(u.payload, u.slot)
+				if #list > 0 then
+					if current then pcall(function() current:Stop(0.1) end); current = nil end
+					local ok, played = tryPlayTrack(animator, list[1], #list == 1)
+					if ok then
+						current = played
+						applySpeed(current, u.slot)
+						dropSkeleton()
+					end
+				end
+				task.wait(2.6)
+				i = i % #usable + 1
+			end
+			if current then pcall(function() current:Stop(0) end) end
+		end)
+	end
+
+	-- the Presets tab draws its cards in the same grid as the other tabs
+	local baseDrawGridPage = drawGridPage
+	drawGridPage = function(dataList)
+		if currentTab ~= "Presets" then return baseDrawGridPage(dataList) end
+		clearGrid()
+		clearSkeletons()
+		gridMsg.Visible = false
+		if not dataList or #dataList == 0 then
+			showGridMessage(#presetList == 0 and "No presets yet\nWear some animations, then tap\n“+ Save current”" or "No presets match")
+			pageLbl.Text = "0 presets"
+			setBtn(prevBtn, C.surfaceHi, 0.7, C.textMuted)
+			setBtn(nextBtn, C.surfaceHi, 0.7, C.textMuted)
+			return
+		end
+		local start = (currentPageIndex - 1) * PER_PAGE + 1
+		local ending = math.min(currentPageIndex * PER_PAGE, #dataList)
+		if start > #dataList then
+			currentPageIndex = 1
+			start = 1
+			ending = math.min(PER_PAGE, #dataList)
+		end
+		local idx = 1
+		for i = start, ending do
+			local entry = dataList[i]
+			if not entry then break end
+			buildPresetCard(entry, idx)
+			idx += 1
+		end
+		updatePager(#dataList)
+		local n = #dataList
+		pageLbl.Text = "Page " .. currentPageIndex .. " / " .. math.max(1, math.ceil(n / PER_PAGE)) .. "  ·  " .. n .. (n == 1 and " preset" or " presets")
+	end
+
+	renderPresets = function(spec)
+		spec = spec or {}
+		local kw = string.lower(spec.keyword or "")
+		local list = {}
+		for _, p in ipairs(presetList) do
+			if kw == "" or string.find(string.lower(p.Name or ""), kw, 1, true) then list[#list + 1] = p end
+		end
+		local mode = spec.sort or "new"
+		if mode == "name" then
+			table.sort(list, function(a, b) return string.lower(a.Name or "") < string.lower(b.Name or "") end)
+		elseif mode ~= "old" then
+			local rev = {}
+			for i = #list, 1, -1 do rev[#rev + 1] = list[i] end
+			list = rev
+		end
+		savedTabList = list
+		drawGridPage(list)
+	end
+
+	saveCurrentBtn.MouseButton1Click:Connect(function()
+		local anims, any = snapshotEquipped()
+		if not any then toast("Nothing equipped yet. Wear an animation first", "bad"); return end
+		local p = {Id = tostring(os.time()) .. tostring(math.random(1000, 9999)), Name = nextPresetName(), Anims = anims, Time = os.time()}
+		presetList[#presetList + 1] = p
+		saveJSON(PRESETS_FILE, presetList)
+		focusNameId = p.Id
+		sb.Text = ""
+		if runSearch then runSearch("") end
+		toast("Saved as " .. p.Name .. ". Type to rename", "ok")
+	end)
+end
 
 refreshSavedView = function()
 	if currentTab ~= "Saved" then return end
@@ -2833,20 +3417,17 @@ runSearch = function(text)
 
 	refreshTags(q, spec)
 
-	local isSit = (currentTab == "Sit")
-	gridHolder.Visible = not isSit
-	sitPanel.Visible = isSit
-	prevBtn.Visible = not isSit
-	nextBtn.Visible = not isSit
-	if isSit then
-		clearGrid()
-		clearSkeletons()
-		gridMsg.Visible = false
-		tagHint.Visible = false
-		pageLbl.Text = ""
-		refreshSitPanel()
+	local isPresets = (currentTab == "Presets")
+	gridHolder.Visible = true
+	presetPanel.Visible = false
+	saveCurrentBtn.Visible = isPresets
+	prevBtn.Visible = true
+	nextBtn.Visible = true
+	if isPresets then
+		renderPresets(spec)
 		return
 	end
+	presetEmpty.Visible = false
 
 	if currentTab ~= "Discover" then
 		local function buildAndDraw()
@@ -2911,7 +3492,7 @@ runSearch = function(text)
 		if myGen ~= searchGen then return end
 		searchResults = filtered
 		if #filtered == 0 then
-			showGridMessage("No emotes matched your search")
+			showGridMessage("No bundles matched your search")
 			updatePager(0)
 		else
 			drawGridPage(searchResults)
@@ -2922,9 +3503,8 @@ end
 local function setTab(tab)
 	if currentTab == tab then return end
 	currentTab = tab
-	if onSitHeightChanged then onSitHeightChanged() end
-	local order = {Discover = 0, Saved = 1, Recent = 2, Sit = 3}
-	local btns = {Discover = tabDiscover, Saved = tabSaved, Recent = tabRecent, Sit = tabSit}
+	local order = {Discover = 0, Saved = 1, Recent = 2, Presets = 3}
+	local btns = {Discover = tabDiscover, Saved = tabSaved, Recent = tabRecent, Presets = tabPresets}
 	for name, b in pairs(btns) do
 		setBtn(b, C.surface, 1, name == tab and C.text or C.textMuted)
 	end
@@ -2936,7 +3516,7 @@ end
 tabDiscover.MouseButton1Click:Connect(function() setTab("Discover") end)
 tabSaved.MouseButton1Click:Connect(function() setTab("Saved") end)
 tabRecent.MouseButton1Click:Connect(function() setTab("Recent") end)
-tabSit.MouseButton1Click:Connect(function() setTab("Sit") end)
+tabPresets.MouseButton1Click:Connect(function() setTab("Presets") end)
 onHistoryChanged = function()
 	if currentTab == "Recent" and runSearch then runSearch(sb.Text) end
 end
@@ -3016,7 +3596,7 @@ nextBtn.MouseButton1Click:Connect(function()
 end)
 
 helpBtn.MouseButton1Click:Connect(function()
-	if logOpen then setLogOpen(false) end
+	if logOpen and setLogOpen then setLogOpen(false) end
 	helpOpen = not helpOpen
     settingsPanel.Visible = false
 	helpPanel.Visible = true
@@ -3037,7 +3617,7 @@ end)
 pad(helpScroll, s(14), s(14), s(10), s(10))
 
 settingsBtn.MouseButton1Click:Connect(function()
-    if logOpen then setLogOpen(false) end
+    if logOpen and setLogOpen then setLogOpen(false) end
     settingsOpen = not settingsOpen
     helpPanel.Visible = false
     settingsPanel.Visible = true
@@ -3054,6 +3634,52 @@ settingsBtn.MouseButton1Click:Connect(function()
         setBtn(settingsBtn, C.surface, 0.2, C.textDim)
     end
 end)
+
+-- Update log (✉ button in the top bar)
+do
+local mailBtn = mkBtn(top, {Text = "✉", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(138), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(17)}, C.surface, 0.2, C.textDim)
+corner(mailBtn, s(8))
+local logPanel = new("Frame", {Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.overlay, BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ClipsDescendants = true, ZIndex = 20}, left)
+corner(logPanel, s(12)); stroke(logPanel, C.stroke, 1, 0.2)
+local logScroll = new("ScrollingFrame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = s(3), ScrollBarImageColor3 = C.surfaceHi, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 21}, logPanel)
+pad(logScroll, s(14), s(14), s(10), s(10))
+local LOG_TEXT = table.concat({
+	'<b>What\'s new</b>',
+	'',
+	'<b>v1.2.2</b>',
+	'•  <b>New: resize the window.</b> Drag the little corner at the bottom right to make it bigger or smaller. It remembers your size.',
+	'•  <b>New: drag bar.</b> A small • • • bar sits under the window. Grab it to move the window around.',
+	'•  <b>New: update log.</b> Tap ✉ at the top to read what changed. It also opens by itself when the script starts.',
+	'',
+	'<font color="#9AA1B8">Tip: tap ? to learn how to search.</font>',
+}, "\n")
+local logText = new("TextLabel", {
+	Position = UDim2.fromOffset(s(14), s(12)), Size = UDim2.new(1, -s(28), 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+	RichText = true, Text = LOG_TEXT, TextWrapped = true, Font = Enum.Font.Gotham, TextSize = s(15), TextColor3 = C.text, TextTransparency = 1,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 22,
+}, logScroll)
+setLogOpen = function(v)
+	logOpen = v
+	if v then
+		helpOpen, settingsOpen = false, false
+		helpPanel.Visible, settingsPanel.Visible = false, false
+		logPanel.Visible = true
+		tw(logPanel, 0.2, {BackgroundTransparency = 0.15})
+		tw(logText, 0.22, {TextTransparency = 0})
+		setBtn(mailBtn, C.surfaceHi, 0.1, C.text)
+		setBtn(helpBtn, C.surface, 0.25, C.textDim)
+		setBtn(settingsBtn, C.surface, 0.2, C.textDim)
+	else
+		tw(logPanel, 0.18, {BackgroundTransparency = 1})
+		tw(logText, 0.18, {TextTransparency = 1})
+		task.delay(0.2, function()
+			if not logOpen then logPanel.Visible = false end
+		end)
+		setBtn(mailBtn, C.surface, 0.2, C.textDim)
+	end
+end
+mailBtn.MouseButton1Click:Connect(function() setLogOpen(not logOpen) end)
+end
 
 local introTargets = nil
 
@@ -3093,48 +3719,9 @@ local function showFromPill()
 	end
 end
 
-local confirmOverlay = new("TextButton", {
-	Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.overlay, BackgroundTransparency = 0.35, BorderSizePixel = 0, Text = "",
-	AutoButtonColor = false, Visible = false, Active = true, ZIndex = 90,
-}, mf)
-local DW, DH = s(300), s(152)
-local dlg = new("Frame", {
-	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(DW, DH),
-	BackgroundColor3 = C.panel, BorderSizePixel = 0, Active = true, ZIndex = 91,
-}, confirmOverlay)
-corner(dlg, s(14)); stroke(dlg, C.stroke, 1, 0.2)
-local dlgScale = new("UIScale", {Scale = 1}, dlg)
-new("TextLabel", {
-	Position = UDim2.fromOffset(s(16), s(14)), Size = UDim2.fromOffset(DW - s(32), s(22)), BackgroundTransparency = 1,
-	Text = "Close Emote Studio?", Font = Enum.Font.GothamBlack, TextSize = s(18), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 92,
-}, dlg)
-new("TextLabel", {
-	Position = UDim2.fromOffset(s(16), s(42)), Size = UDim2.fromOffset(DW - s(32), s(50)), BackgroundTransparency = 1,
-	Text = "This will unload the script and stop any emote that is playing. To just hide the window, use  –  instead.",
-	Font = Enum.Font.Gotham, TextSize = s(14), TextColor3 = C.textDim, TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 92,
-}, dlg)
-local cBtnW = math.floor((DW - s(32) - s(10)) / 2)
-local cancelCloseBtn = mkBtn(dlg, {Text = "Cancel", Size = UDim2.fromOffset(cBtnW, s(36)), Position = UDim2.fromOffset(s(16), DH - s(16) - s(36)), TextSize = s(14), ZIndex = 92}, C.surfaceHi, 0.1, C.text)
-corner(cancelCloseBtn, s(9))
-local confirmCloseBtn = mkBtn(dlg, {Text = "Close", Size = UDim2.fromOffset(cBtnW, s(36)), Position = UDim2.fromOffset(s(16) + cBtnW + s(10), DH - s(16) - s(36)), TextSize = s(14), ZIndex = 92}, Color3.fromRGB(160, 84, 84), 0, WHITE)
-corner(confirmCloseBtn, s(9))
-local function hideConfirm() confirmOverlay.Visible = false end
-local function showConfirm()
-	confirmOverlay.BackgroundTransparency = 1
-	confirmOverlay.Visible = true
-	dlgScale.Scale = 0.9
-	tw(confirmOverlay, 0.15, {BackgroundTransparency = 0.35})
-	tw(dlgScale, 0.22, {Scale = 1}, Enum.EasingStyle.Back)
-end
-cancelCloseBtn.MouseButton1Click:Connect(hideConfirm)
-confirmOverlay.MouseButton1Click:Connect(hideConfirm)
-confirmCloseBtn.MouseButton1Click:Connect(function()
-	if type(env.EmoteStudioCleanup) == "function" then env.EmoteStudioCleanup() end
-end)
-closeBtn.MouseButton1Click:Connect(showConfirm)
+closeBtn.MouseButton1Click:Connect(hideToPill)
 minBtn.MouseButton1Click:Connect(hideToPill)
-do -- the EMO icon can be dragged; a tap (no movement) still opens the window
+do -- the UGC icon can be dragged; a tap (no movement) still opens the window
 	local pDragging, pMoved, pStart, pCenter = false, false, nil, nil
 	local DRAG_THRESHOLD = 6
 	pill.InputBegan:Connect(function(input)
@@ -3221,20 +3808,11 @@ track(uis.InputEnded:Connect(function(input)
 	end
 end))
 
--- ======================================================================
--- Drag bar under the window  +  Emote Wheel icon (top of screen, horizontal drag)
--- +  Emote Wheel editor (fills the native Roblox emote wheel, like the 7yd7 script)
--- ======================================================================
-local okWheel, errWheel = pcall(function()
-	local guiS = game:GetService("GuiService")
-	local coreGui = game:GetService("CoreGui")
+-- Drag bar under the window (grab it to move the window)
+pcall(function()
 	local function isPressX(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
 	local function isMoveX(i) return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch end
 	local function alive() return g and g.Parent ~= nil end
-
-	------------------------------------------------------------------
-	-- 1) Drag bar under the window
-	------------------------------------------------------------------
 	local bar = mkBtn(g, {
 		Name = "DragBar", Text = "• • •", Size = UDim2.fromOffset(s(330), s(16)), AnchorPoint = Vector2.new(0.5, 0),
 		TextSize = s(12), ZIndex = 50, Active = true,
@@ -3270,358 +3848,11 @@ local okWheel, errWheel = pcall(function()
 	track(uis.InputEnded:Connect(function(input)
 		if bDrag and isPressX(input) then bDrag = false end
 	end))
-
-	------------------------------------------------------------------
-	-- 2) Wheel data (pages of 8 slots), saved to FeEmote_Wheel.json
-	------------------------------------------------------------------
-	local WHEEL_FILE = "FeEmote_Wheel.json"
-	local SLOTS = 8
-	local wheelData = loadJSON(WHEEL_FILE)
-	if type(wheelData.pages) ~= "table" or #wheelData.pages == 0 then
-		wheelData = {pages = {}, cur = 1, used = false}
-	end
-	local function blankPage()
-		local sl = {}
-		for i = 1, SLOTS do sl[i] = false end
-		return {slots = sl}
-	end
-	for pi = 1, math.max(#wheelData.pages, 1) do
-		local pg = wheelData.pages[pi]
-		if type(pg) ~= "table" or type(pg.slots) ~= "table" then pg = blankPage(); wheelData.pages[pi] = pg end
-		for i = 1, SLOTS do
-			local v = pg.slots[i]
-			if type(v) ~= "table" or not tonumber(v.Id) then pg.slots[i] = false end
-		end
-	end
-	wheelData.cur = math.clamp(tonumber(wheelData.cur) or 1, 1, #wheelData.pages)
-	wheelData.used = wheelData.used and true or false
-	local function saveWheel() queueSave(WHEEL_FILE, wheelData) end
-
-	local function getFront()
-		local ok, f = pcall(function() return coreGui.RobloxGui.EmotesMenu.Children.Main.EmotesWheel.Front.EmotesButtons end)
-		if ok then return f end
-		return nil
-	end
-	local function wheelVisible()
-		local ok, v = pcall(function() return coreGui.RobloxGui.EmotesMenu.Children.Main.EmotesWheel.Visible end)
-		return ok and v == true
-	end
-
-	-- slots on the current page, packed in order (the native wheel has no gaps)
-	local lastEntries = nil
-	local function currentEntries()
-		local pg = wheelData.pages[wheelData.cur]
-		local out = {}
-		for i = 1, SLOTS do
-			local sl = pg.slots[i]
-			if sl then out[#out + 1] = {Id = tonumber(sl.Id), Name = tostring(sl.Name or ("Emote " .. tostring(sl.Id))), slot = i} end
-		end
-		return out
-	end
-
-	local function pushImages()
-		if not lastEntries then return end
-		local front = getFront()
-		if not front then return end
-		for idx, e in ipairs(lastEntries) do
-			local ch = front:FindFirstChild(tostring(idx))
-			if ch and ch:IsA("ImageLabel") then
-				local want = "rbxthumb://type=Asset&id=" .. tostring(e.Id) .. "&w=420&h=420"
-				if ch.Image ~= want then ch.Image = want end
-			end
-		end
-	end
-
-	-- keeps the thumbnails right while the wheel is open (the native menu likes to reset them)
-	task.spawn(function()
-		while alive() do
-			if wheelData.used and lastEntries and wheelVisible() then pcall(pushImages) end
-			task.wait(0.4)
-		end
-	end)
-
-	local function applyWheel(quiet)
-		local entries = currentEntries()
-		local char = lp.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local desc = hum and hum:FindFirstChildOfClass("HumanoidDescription")
-		if not desc then
-			if not quiet then toast("Couldn't find your HumanoidDescription", "bad") end
-			return false
-		end
-		if #entries == 0 then
-			lastEntries = nil
-			return false
-		end
-		local tbl, eq, used = {}, {}, {}
-		for _, e in ipairs(entries) do
-			local nm = e.Name
-			if used[nm] then nm = nm .. " #" .. e.slot end
-			used[nm] = true
-			tbl[nm] = {e.Id}
-			eq[#eq + 1] = nm
-		end
-		local ok = pcall(function()
-			desc:SetEmotes(tbl)
-			desc:SetEquippedEmotes(eq)
-		end)
-		if not ok then
-			if not quiet then toast("Couldn't update the emote wheel", "bad") end
-			return false
-		end
-		lastEntries = entries
-		task.delay(0.15, function() pcall(pushImages) end)
-		return true
-	end
-
-	track(lp.CharacterAdded:Connect(function(c)
-		if not wheelData.used then return end
-		task.spawn(function()
-			local hum = c:WaitForChild("Humanoid", 10)
-			if hum then hum:WaitForChild("HumanoidDescription", 10) end
-			task.wait(1.5)
-			if alive() then applyWheel(true) end
-		end)
-	end))
-	if wheelData.used then task.delay(1.5, function() if alive() then applyWheel(true) end end) end
-
-	local function toggleWheel()
-		if wheelData.used then applyWheel(true) end
-		local open = wheelVisible()
-		local ok = pcall(function() guiS:SetEmotesMenuOpen(not open) end)
-		if not ok then toast("Emote wheel isn't available here", "bad"); return end
-		if not open then
-			task.delay(0.5, function()
-				if alive() and not wheelVisible() then toast("This game has the emote wheel disabled", "bad") end
-			end)
-		end
-	end
-
-	------------------------------------------------------------------
-	-- 3) Slot editor inside the right panel (ATv1 style):
-	--    the "Wheel" button swaps the preview for a grid of slot buttons
-	------------------------------------------------------------------
-	local wf = new("Frame", {
-		Name = "WheelEditor", Position = masterViewport.Position, Size = masterViewport.Size,
-		BackgroundColor3 = C.overlay, BackgroundTransparency = 0.15, BorderSizePixel = 0, Visible = false, ClipsDescendants = true,
-	}, rightP)
-	corner(wf, s(12)); stroke(wf, C.stroke, 1, 0.5)
-	local WP = s(8)
-	local wfW = masterViewport.Size.X.Offset - WP * 2
-
-	local pageRow = new("Frame", {Position = UDim2.fromOffset(WP, s(8)), Size = UDim2.fromOffset(wfW, s(26)), BackgroundTransparency = 1}, wf)
-	new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, s(4)), VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, pageRow)
-	local function smallBtn(text, order, bg)
-		local b = mkBtn(pageRow, {Text = text, Size = UDim2.fromOffset(s(26), s(26)), TextSize = s(13), LayoutOrder = order}, bg or C.surface, 0.3, C.text)
-		corner(b, s(8))
-		return b
-	end
-	local prevPg = smallBtn("◀", 1)
-	local pageLbl = new("TextLabel", {Size = UDim2.fromOffset(wfW - s(26) * 4 - s(4) * 4, s(26)), BackgroundTransparency = 1, Text = "Wheel 1 / 1", Font = Enum.Font.GothamBold, TextSize = s(12), TextColor3 = C.text, LayoutOrder = 2}, pageRow)
-	local nextPg = smallBtn("▶", 3)
-	local addPg = smallBtn("+", 4, C.surfaceHi)
-	local delPg = smallBtn("−", 5, Color3.fromRGB(160, 80, 80))
-
-	local slotGrid = new("Frame", {Position = UDim2.fromOffset(WP, s(40)), Size = UDim2.fromOffset(wfW, s(62)), BackgroundTransparency = 1}, wf)
-	local cellW = math.floor((wfW - s(6) * 3) / 4)
-	new("UIGridLayout", {CellSize = UDim2.fromOffset(cellW, s(28)), CellPadding = UDim2.fromOffset(s(6), s(6)), SortOrder = Enum.SortOrder.LayoutOrder}, slotGrid)
-	local slotBtns, selSlot = {}, 1
-	for i = 1, SLOTS do
-		local b = mkBtn(slotGrid, {Text = tostring(i), LayoutOrder = i, TextSize = s(11), TextTruncate = Enum.TextTruncate.AtEnd}, C.surface, 0.5, C.textMuted)
-		corner(b, s(8)); pad(b, s(3), s(3))
-		slotBtns[i] = b
-	end
-
-	local halfW2 = math.floor((wfW - s(6)) / 2)
-	local assignB = mkBtn(wf, {Text = "Assign Selected", Size = UDim2.fromOffset(halfW2, s(30)), Position = UDim2.fromOffset(WP, s(110)), TextSize = s(12)}, C.surfaceHi, 0.35, C.text)
-	corner(assignB, s(9))
-	local clearB = mkBtn(wf, {Text = "Clear Slot", Size = UDim2.fromOffset(halfW2, s(30)), Position = UDim2.fromOffset(WP + halfW2 + s(6), s(110)), TextSize = s(12)}, Color3.fromRGB(160, 80, 80), 0.55, C.text)
-	corner(clearB, s(9))
-	local infoLbl = new("TextLabel", {
-		Position = UDim2.fromOffset(WP, s(146)), Size = UDim2.fromOffset(wfW, s(38)), BackgroundTransparency = 1, Text = "",
-		Font = Enum.Font.Gotham, TextSize = s(11), TextColor3 = C.textMuted, TextWrapped = true,
-		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-	}, wf)
-
-	local wheelMode = false
-	local refreshWheelUI
-	refreshWheelUI = function(msg)
-		local pg = wheelData.pages[wheelData.cur]
-		pageLbl.Text = "Wheel " .. wheelData.cur .. " / " .. #wheelData.pages
-		for i = 1, SLOTS do
-			local v, b = pg.slots[i], slotBtns[i]
-			local isSel = (i == selSlot)
-			b.Text = v and tostring(v.Name) or tostring(i)
-			setBtn(b, isSel and C.surfaceHi or C.surface, isSel and 0.05 or 0.5, v and C.text or C.textMuted)
-		end
-		if msg then
-			infoLbl.Text = msg
-		else
-			local v = pg.slots[selSlot]
-			local sel = (activeBundle and activeBundle.Name) and ("\nSelected emote: " .. tostring(activeBundle.Name)) or "\nPick an emote in the list first."
-			infoLbl.Text = (v and ("Slot " .. selSlot .. ": " .. tostring(v.Name)) or ("Slot " .. selSlot .. " is empty")) .. sel
-		end
-	end
-
-	local function changed(msg)
-		wheelData.used = true
-		saveWheel()
-		local ok = applyWheel(true)
-		refreshWheelUI(msg or (ok and "Wheel updated." or "Saved. It applies once your character is ready."))
-	end
-
-	for i, b in ipairs(slotBtns) do
-		b.MouseButton1Click:Connect(function()
-			selSlot = i
-			refreshWheelUI()
-		end)
-	end
-	assignB.MouseButton1Click:Connect(function()
-		if not (activeBundle and activeBundle.Id) then
-			refreshWheelUI("Select an emote in the list first.")
-			return
-		end
-		local pg = wheelData.pages[wheelData.cur]
-		pg.slots[selSlot] = {Id = tonumber(activeBundle.Id), Name = tostring(activeBundle.Name or "Emote")}
-		local filled = selSlot
-		selSlot = selSlot % SLOTS + 1
-		changed("Slot " .. filled .. " set to " .. tostring(activeBundle.Name))
-	end)
-	clearB.MouseButton1Click:Connect(function()
-		wheelData.pages[wheelData.cur].slots[selSlot] = false
-		changed("Slot " .. selSlot .. " cleared")
-	end)
-	prevPg.MouseButton1Click:Connect(function()
-		wheelData.cur = wheelData.cur - 1
-		if wheelData.cur < 1 then wheelData.cur = #wheelData.pages end
-		selSlot = 1
-		if wheelData.used then changed() else saveWheel(); refreshWheelUI() end
-	end)
-	nextPg.MouseButton1Click:Connect(function()
-		wheelData.cur = wheelData.cur % #wheelData.pages + 1
-		selSlot = 1
-		if wheelData.used then changed() else saveWheel(); refreshWheelUI() end
-	end)
-	addPg.MouseButton1Click:Connect(function()
-		wheelData.pages[#wheelData.pages + 1] = blankPage()
-		wheelData.cur = #wheelData.pages
-		selSlot = 1
-		saveWheel()
-		refreshWheelUI("New wheel page added.")
-	end)
-	delPg.MouseButton1Click:Connect(function()
-		if #wheelData.pages <= 1 then
-			wheelData.pages[1] = blankPage()
-		else
-			table.remove(wheelData.pages, wheelData.cur)
-			wheelData.cur = math.clamp(wheelData.cur, 1, #wheelData.pages)
-		end
-		selSlot = 1
-		if wheelData.used then changed("Page removed.") else saveWheel(); refreshWheelUI("Page removed.") end
-	end)
-
-	local modeBtn = mkBtn(rightP, {
-		Text = "Wheel", Size = UDim2.fromOffset(s(58), s(24)), Position = UDim2.fromOffset(IP + innerW - s(58) - s(6), IP + s(6)),
-		TextSize = s(12), ZIndex = 10,
-	}, C.surface, 0.15, C.text)
-	corner(modeBtn, s(8)); stroke(modeBtn, C.stroke, 1, 0.5)
-	modeBtn.MouseButton1Click:Connect(function()
-		wheelMode = not wheelMode
-		wf.Visible = wheelMode
-		masterViewport.Visible = not wheelMode
-		modeBtn.Text = wheelMode and "Preview" or "Wheel"
-		if wheelMode then refreshWheelUI() end
-	end)
-	-- keep the "selected emote" line current while the editor is open
-	local lastSel = nil
-	task.spawn(function()
-		while alive() do
-			if wheelMode and activeBundle and activeBundle.Id ~= lastSel then
-				lastSel = activeBundle.Id
-				refreshWheelUI()
-			end
-			task.wait(0.3)
-		end
-	end)
-
-	------------------------------------------------------------------
-	-- 4) Wheel icon at the top of the screen (looks like Roblox's Emotes icon,
-	--    horizontal drag only)
-	------------------------------------------------------------------
-	local ICON = s(46)
-	local holder = new("Frame", {
-		Name = "WheelIcon", Size = UDim2.fromOffset(ICON, ICON), AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(math.clamp(tonumber(scriptSettings.wheelIconX) or 0.5, 0.04, 0.96), 0, 0, s(28)),
-		BackgroundTransparency = 1, ZIndex = 60,
-	}, g)
-	local wheelBtn = mkBtn(holder, {Text = "", Size = UDim2.fromOffset(ICON, ICON), ZIndex = 61, Active = true}, C.overlay, 0.1, C.text)
-	round(wheelBtn); stroke(wheelBtn, C.accent2, 1, 0.45)
-
-	-- icon art: tilted rounded square with a face + a small heart (like the Roblox Emotes icon)
-	local face = new("Frame", {
-		Size = UDim2.fromOffset(s(22), s(22)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, -s(2), 0.5, -s(2)),
-		BackgroundTransparency = 1, Rotation = -8, ZIndex = 62,
-	}, wheelBtn)
-	corner(face, s(7)); stroke(face, C.text, 2, 0)
-	for _, fx in ipairs({0.3, 0.68}) do
-		local eye = new("Frame", {
-			Size = UDim2.fromOffset(s(3), s(5)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(fx, 0.36),
-			BackgroundColor3 = C.text, BorderSizePixel = 0, ZIndex = 63,
-		}, face)
-		round(eye)
-	end
-	local smileClip = new("Frame", {
-		Size = UDim2.fromOffset(s(10), s(5)), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.66),
-		BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 63,
-	}, face)
-	local ring = new("Frame", {Size = UDim2.fromOffset(s(10), s(10)), Position = UDim2.fromOffset(0, -s(5)), BackgroundTransparency = 1, ZIndex = 63}, smileClip)
-	round(ring); stroke(ring, C.text, 2, 0)
-	local heartBack = new("Frame", {
-		Size = UDim2.fromOffset(s(16), s(16)), AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -s(5), 1, -s(5)),
-		BackgroundColor3 = C.overlay, BorderSizePixel = 0, ZIndex = 64,
-	}, wheelBtn)
-	round(heartBack)
-	new("TextLabel", {
-		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "♥", Font = Enum.Font.GothamBold, TextSize = s(13),
-		TextColor3 = C.text, ZIndex = 65,
-	}, heartBack)
-
-	local iDrag, iMoved, iStartX, iStartFrac = false, false, 0, 0.5
-	wheelBtn.InputBegan:Connect(function(input)
-		if isPressX(input) then
-			iDrag, iMoved = true, false
-			iStartX = input.Position.X
-			iStartFrac = holder.Position.X.Scale
-		end
-	end)
-	track(uis.InputChanged:Connect(function(input)
-		if not iDrag or not isMoveX(input) then return end
-		local dx = input.Position.X - iStartX
-		if not iMoved and math.abs(dx) < 6 then return end
-		iMoved = true
-		local W = math.max(g.AbsoluteSize.X, 1)
-		local margin = (holder.AbsoluteSize.X / 2 + s(4)) / W
-		holder.Position = UDim2.new(math.clamp(iStartFrac + dx / W, margin, 1 - margin), 0, 0, s(28))
-	end))
-	track(uis.InputEnded:Connect(function(input)
-		if iDrag and isPressX(input) then
-			iDrag = false
-			if iMoved then
-				scriptSettings.wheelIconX = holder.Position.X.Scale
-				saveSettings()
-			end
-		end
-	end))
-	wheelBtn.MouseButton1Click:Connect(function()
-		if iMoved then iMoved = false; return end
-		toggleWheel()
-	end)
 end)
-if not okWheel then warn("[Emote Studio] wheel module error: " .. tostring(errWheel)) end
 
 track(uis.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then return end
-	if input.KeyCode == Enum.KeyCode.RightControl then
+	if input.KeyCode == Enum.KeyCode.RightShift then
 		if mf.Visible then hideToPill() else showFromPill() end
 	elseif input.KeyCode == Enum.KeyCode.Escape and confirmOverlay.Visible then
 		hideConfirm()
@@ -3641,8 +3872,7 @@ track(uis.InputBegan:Connect(function(input, gameProcessed)
 	end
 end))
 
-env.EmoteStudioCleanup = function()
-	fetchQueueAlive = false
+env.UgcAnimStudioCleanup = function()
 	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
 	table.clear(connections)
 	for obj in pairs(spinning) do spinning[obj] = nil end
@@ -3652,36 +3882,30 @@ env.EmoteStudioCleanup = function()
 		shimmers[obj] = nil
 	end
 	if masterTrack then pcall(function() masterTrack:Stop(0) end) end
-	stopEmote(0)
-	stopSitEmote(0)
-	onEmoteChanged = nil
-	pcall(saveSettings)
-	pcall(function() if rigTemplate then rigTemplate:Destroy(); rigTemplate = nil end end)
 	tweenShutdown()
 	pcall(function() g:Destroy() end)
-	env.EmoteStudio = nil
-	env.EmoteStudioCleanup = nil
 end
 
 runSearch("")
 
-env.EmoteStudio = {gui = g, main = mf}
+env.UgcAnimStudio = {gui = g, main = mf}
 
 -- open the update log automatically when the script starts
 task.delay(1, function()
-	if g and g.Parent and not logOpen then setLogOpen(true) end
+	if g and g.Parent and setLogOpen and not logOpen then setLogOpen(true) end
 end)
 
+end)()
 end)
 
 if not uiOk then
-	warn("[Emote Studio] BUILD ERROR: " .. tostring(uiErr))
+	warn("[UGC Anim Studio] BUILD ERROR: " .. tostring(uiErr))
 	dbg("BUILD ERROR: " .. tostring(uiErr))
 else
 	dbg("ui built successfully")
 
 	pcall(function()
-		local mf2 = env.EmoteStudio and env.EmoteStudio.main
+		local mf2 = env.UgcAnimStudio and env.UgcAnimStudio.main
 		if not mf2 then return end
 
 		local us = mf2:FindFirstChildOfClass("UIScale") or Instance.new("UIScale", mf2)

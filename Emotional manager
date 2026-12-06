@@ -526,6 +526,18 @@ local function loadAndPlay(animator, animation, loopOverride)
 		t.Priority = Enum.AnimationPriority.Action4
 		if loopOverride == nil then t.Looped = scriptSettings.loopEmote and true or false else t.Looped = loopOverride end
 		t:Play(0.15, 1, scriptSettings.emoteSpeed or 1)
+		-- if another script (e.g. ATv1) changes this track's speed, put the chosen speed back at once
+		pcall(function()
+			local conn
+			conn = t:GetPropertyChangedSignal("Speed"):Connect(function()
+				local want = scriptSettings.emoteSpeed or 1
+				local okS, cur = pcall(function() return t.Speed end)
+				if okS and type(cur) == "number" and math.abs(cur - want) > 0.001 then
+					pcall(function() t:AdjustSpeed(want) end)
+				end
+			end)
+			t.Stopped:Connect(function() if conn then conn:Disconnect() end end)
+		end)
 		return t
 	end)
 	if not ok or not tr then return nil end
@@ -1533,7 +1545,7 @@ local HELP_TEXT = table.concat({
 	'<font color="#B0B0B2">Recent tab:</font> same filters except is:favorite',
 	'',
 	'<b>Playing emotes</b>',
-	'Click a card to preview the emote, then press <b>Play Emote</b> (or the Play button on the card). Press <b>Stop</b> to end it. Emotes also stop when you move or jump. Loop, speed and the stop-on-move behaviour can be changed in the ⚙ settings.',
+	'Click a card to preview the emote, then press <b>Play Emote</b> (or the Play button on the card). Press <b>Stop</b> to end it. Emotes also stop when you move or jump. Loop and the stop-on-move behaviour can be changed in the ⚙ settings. The emote speed is on the preview: tap the number to type a speed, or use − and +.',
 	'',
 	'<font color="#B0B0B2">Tab</font>  autocomplete the highlighted suggestion',
 	'Example:  <i>dance sort:mostfavorited price:free</i>',
@@ -1618,7 +1630,8 @@ local LOG_TEXT = table.concat({
 	'<b>v2.4</b>',
 	'•  <b>Sit Edit only works when sitting freely.</b> If you sit on a seat or a vehicle, your character goes back to the default sit pose (no emote, no sit height).',
 	'•  Added a note about this in the Sit Edit tab.',
-	'•  <b>Emote speed +/- buttons.</b> Fine-tune the speed in steps of 0.05 in ⚙ settings. The speed can now go down to <b>x0</b>, which freezes (pauses) the emote.',
+	'•  <b>Emote speed moved to the preview</b> (above Play Emote and Stop). The slider is gone: tap the number to type any speed, or use − and + (steps of 0.1, hold to repeat). The range is now <b>x0 to x50</b>, and x0 freezes (pauses) the emote.',
+	'•  Fixed: the speed now also applies to the emote on your character (and the sit emote), not only to the preview. It retimes every emote track that is really playing, the same way ATv1 retimes its animations.',
 	'•  <b>Chat to sit.</b> Send a message that starts with the word <b>sit</b> and your character sits down. Only the first word counts.',
 	'•  The update log now opens by itself when the script starts.',
 	'',
@@ -1641,7 +1654,7 @@ local LOG_TEXT = table.concat({
 	'•  Brand new! Search the catalog for emotes, preview them, and play them on your character.',
 	'•  Press <b>Play Emote</b> to start and <b>Stop</b> to end.',
 	'•  Emotes stop when you walk or jump, like real ones. You can turn this off in ⚙.',
-	'•  <b>Loop</b> and <b>Speed</b> are in ⚙ settings.',
+	'•  <b>Loop</b> is in ⚙ settings. <b>Speed</b> is now on the preview.',
 	'•  <b>Saved</b> keeps your favorites. <b>Recent</b> shows what you played lately.',
 	'',
 	'<font color="#9AA1B8">Tip: tap ? to learn how to search.</font>',
@@ -1842,33 +1855,6 @@ mkToggle("Loop Emote", s(10), "loopEmote", function(v)
 end)
 mkToggle("Stop When Moving / Jumping", s(85), "stopOnMove")
 
-addSettingLabel("Emote Speed  (x0 = pause)", s(160))
-local SPEED_STEP = 0.05
-local function applySpeed(val)
-	scriptSettings.emoteSpeed = val
-	saveSettings()
-	local tr = emoteState.track
-	if tr then pcall(function() tr:AdjustSpeed(val) end) end
-	if onSpeedChanged then onSpeedChanged(val) end
-end
-local _, speedSet = createSlider(setScroll, "", 0, 3, math.clamp(scriptSettings.emoteSpeed, 0, 3), s(188), applySpeed, SPEED_STEP)
-local function nudgeSpeed(delta)
-	local v = math.floor((scriptSettings.emoteSpeed or 1) / SPEED_STEP + 0.5) * SPEED_STEP + delta
-	v = math.clamp(math.floor(v / SPEED_STEP + 0.5) * SPEED_STEP, 0, 3)
-	if v < SPEED_STEP / 2 then v = 0 end
-	speedSet(v)
-	applySpeed(v)
-end
-local speedMinus = mkBtn(setScroll, {Text = "−", Size = UDim2.fromOffset(s(40), s(26)), Position = UDim2.fromOffset(0, s(232)), TextSize = s(17), ZIndex = 22}, C.surfaceHi, 0.2, C.text)
-corner(speedMinus, s(6))
-local speedPlus = mkBtn(setScroll, {Text = "+", Size = UDim2.fromOffset(s(40), s(26)), Position = UDim2.fromOffset(s(46), s(232)), TextSize = s(17), ZIndex = 22}, C.surfaceHi, 0.2, C.text)
-corner(speedPlus, s(6))
-local speedReset = mkBtn(setScroll, {Text = "Reset x1", Size = UDim2.fromOffset(s(76), s(26)), Position = UDim2.fromOffset(s(92), s(232)), TextSize = s(13), ZIndex = 22}, C.surface, 0.2, C.textDim)
-corner(speedReset, s(6))
-speedMinus.MouseButton1Click:Connect(function() nudgeSpeed(-SPEED_STEP) end)
-speedPlus.MouseButton1Click:Connect(function() nudgeSpeed(SPEED_STEP) end)
-speedReset.MouseButton1Click:Connect(function() speedSet(1); applySpeed(1) end)
-
 local footer = new("Frame", {Position = UDim2.fromOffset(0, BODY_H - FOOT_H), Size = UDim2.fromOffset(LW, FOOT_H), BackgroundTransparency = 1}, left)
 local prevBtn = mkBtn(footer, {Text = "← Back", Size = UDim2.fromOffset(s(90), FOOT_H), TextSize = s(14)}, C.surfaceHi, 0.6, C.textMuted)
 corner(prevBtn, s(8))
@@ -1896,6 +1882,93 @@ local statusChip = new("TextLabel", {
 	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.3, BorderSizePixel = 0, Text = "NO EMOTE", Font = Enum.Font.GothamBold, TextSize = s(13), TextColor3 = C.textMuted, ZIndex = 6,
 }, masterViewport)
 round(statusChip); pad(statusChip, s(12), s(12))
+
+-- Emote speed: [-]  x1.00 (tap to type)  [+]   range x0 (pause) to x50
+local SPEED_MAX = 50
+local SPEED_STEP = 0.1
+local speedBox
+local function fmtSpeed(v) return string.format("x%.2f", v) end
+-- Like ATv1: don't trust one stored track, look at every track that is really playing on
+-- the character and retime ours (the emote, the sit emote, any other "ESEmote" track).
+local function applyEmoteSpeeds()
+	local want = scriptSettings.emoteSpeed or 1
+	local function setSpeed(tr)
+		if not tr then return end
+		local ok, playing, cur = pcall(function() return tr.IsPlaying, tr.Speed end)
+		if ok and playing and type(cur) == "number" and math.abs(cur - want) > 0.001 then
+			pcall(function() tr:AdjustSpeed(want) end)
+		end
+	end
+	setSpeed(emoteState.track)
+	setSpeed(sitState.track)
+	local char = lp.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local animator = hum and hum:FindFirstChildOfClass("Animator")
+	if animator then
+		local ok, list = pcall(function() return animator:GetPlayingAnimationTracks() end)
+		if ok and list then
+			for _, tr in ipairs(list) do
+				local a = tr.Animation
+				if a and a.Name == "ESEmote" then setSpeed(tr) end
+			end
+		end
+	end
+end
+track(rs.Heartbeat:Connect(applyEmoteSpeeds))
+track(rs.RenderStepped:Connect(applyEmoteSpeeds))
+local function applySpeed(val)
+	val = math.clamp(tonumber(val) or 1, 0, SPEED_MAX)
+	val = math.floor(val * 100 + 0.5) / 100
+	scriptSettings.emoteSpeed = val
+	if speedBox then speedBox.Text = fmtSpeed(val) end
+	saveSettings()
+	applyEmoteSpeeds()
+	if onSpeedChanged then onSpeedChanged(val) end
+end
+local speedHolder = new("Frame", {
+	AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -s(8), 1, -s(10)), Size = UDim2.fromOffset(s(92), s(24)),
+	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.3, BorderSizePixel = 0, ZIndex = 6,
+}, masterViewport)
+round(speedHolder)
+local speedMinus = mkBtn(speedHolder, {Text = "−", Size = UDim2.fromOffset(s(22), s(24)), TextSize = s(16), ZIndex = 7}, C.surfaceHi, 0.4, C.text)
+round(speedMinus)
+local speedPlus = mkBtn(speedHolder, {Text = "+", Size = UDim2.fromOffset(s(22), s(24)), Position = UDim2.new(1, -s(22), 0, 0), TextSize = s(16), ZIndex = 7}, C.surfaceHi, 0.4, C.text)
+round(speedPlus)
+speedBox = new("TextBox", {
+	Position = UDim2.fromOffset(s(22), 0), Size = UDim2.new(1, -s(44), 1, 0), BackgroundTransparency = 1,
+	Text = fmtSpeed(math.clamp(scriptSettings.emoteSpeed or 1, 0, SPEED_MAX)), PlaceholderText = "speed", ClearTextOnFocus = true,
+	Font = Enum.Font.GothamBold, TextSize = s(12), TextColor3 = C.text, ZIndex = 7,
+}, speedHolder)
+speedBox.FocusLost:Connect(function()
+	local n = tonumber((speedBox.Text:gsub("[xX%s]", ""):gsub(",", ".")))
+	applySpeed(n or scriptSettings.emoteSpeed or 1)
+end)
+-- tap = one step, hold = repeat (faster after 2s)
+local function bindNudge(btn, dir)
+	local holdId = 0
+	local function nudge(step)
+		applySpeed((scriptSettings.emoteSpeed or 1) + dir * step)
+	end
+	btn.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		holdId = holdId + 1
+		local my = holdId
+		nudge(SPEED_STEP)
+		task.spawn(function()
+			local t0 = os.clock()
+			task.wait(0.4)
+			while holdId == my and g.Parent do
+				nudge((os.clock() - t0) > 2 and 5 or SPEED_STEP)
+				task.wait(0.06)
+			end
+		end)
+	end)
+	btn.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then holdId = holdId + 1 end
+	end)
+end
+bindNudge(speedMinus, -1)
+bindNudge(speedPlus, 1)
 
 local yInfo = IP + VPH + s(6)
 local nameLabel = new("TextLabel", {Position = UDim2.fromOffset(IP, yInfo), Size = UDim2.fromOffset(innerW - s(42), s(22)), BackgroundTransparency = 1, Text = "No emote selected", Font = Enum.Font.GothamBold, TextSize = s(17), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, rightP)
@@ -3478,7 +3551,7 @@ local okWheel, errWheel = pcall(function()
 	local ICON = s(46)
 	local holder = new("Frame", {
 		Name = "WheelIcon", Size = UDim2.fromOffset(ICON, ICON), AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(math.clamp(tonumber(scriptSettings.wheelIconX) or 0.5, 0.04, 0.96), 0, 0, s(6)),
+		Position = UDim2.new(math.clamp(tonumber(scriptSettings.wheelIconX) or 0.5, 0.04, 0.96), 0, 0, s(28)),
 		BackgroundTransparency = 1, ZIndex = 60,
 	}, g)
 	local wheelBtn = mkBtn(holder, {Text = "", Size = UDim2.fromOffset(ICON, ICON), ZIndex = 61, Active = true}, C.overlay, 0.1, C.text)
@@ -3528,7 +3601,7 @@ local okWheel, errWheel = pcall(function()
 		iMoved = true
 		local W = math.max(g.AbsoluteSize.X, 1)
 		local margin = (holder.AbsoluteSize.X / 2 + s(4)) / W
-		holder.Position = UDim2.new(math.clamp(iStartFrac + dx / W, margin, 1 - margin), 0, 0, s(6))
+		holder.Position = UDim2.new(math.clamp(iStartFrac + dx / W, margin, 1 - margin), 0, 0, s(28))
 	end))
 	track(uis.InputEnded:Connect(function(input)
 		if iDrag and isPressX(input) then
